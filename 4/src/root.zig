@@ -5,6 +5,7 @@ const Bundle = std.crypto.Certificate.Bundle;
 
 const SslClientContext = ssl.SslClientContext;
 const SslDiagnostic = ssl.SslDiagnostic;
+const TlsVersion = ssl.TlsVersion;
 
 fn printAllSslDiagnostics() void {
     var buf: [256]u8 = undefined;
@@ -22,7 +23,9 @@ pub fn test_ssl(allocator: std.mem.Allocator, io: std.Io) !void {
     defer bundle.deinit(allocator);
 
     const ctx = SslClientContext.init(.{
-        .method = SslClientContext.Method.TLS,
+        .method = .{
+            .TLS = TlsVersion.v1_3,
+        },
         .verification = .{
             .bundle = bundle,
         },

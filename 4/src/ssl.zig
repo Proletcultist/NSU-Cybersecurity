@@ -36,8 +36,20 @@ pub const SslDiagnostic = struct {
 
 // See SSL_CTX_NEW(3ssl)
 // Only TLS for now
-const SslMethod = enum {
+const SslMethodProtocol = enum {
     TLS,
+};
+
+pub const TlsVersion = enum {
+    v1,
+    v1_1,
+    v1_2,
+    v1_3,
+};
+
+// The protocol and the minimal version of it to use
+pub const SslMethod = union(SslMethodProtocol)  {
+    TLS: TlsVersion,
 };
 
 pub const x509StoreError = error {
@@ -71,7 +83,7 @@ fn loadBundleIntoX509Store(store: *c.X509_STORE, bundle: *const Bundle) x509Stor
     }
 }
 
-pub const SslContextInitError = x509StoreError || error{SslContextInitError, MissingX509Store};
+pub const SslContextInitError = x509StoreError || error{SslContextInitError};
 
 pub const SslServerContext = struct {
     ctx: *c.SSL_CTX,
@@ -97,8 +109,25 @@ pub const SslServerContext = struct {
     // Doesn't get ownership over any of the values in options
     pub fn init(options: Options) SslContextInitError!SslServerContext {
         const ctx: *c.SSL_CTX = switch (options.method) {
-            Method.TLS => c.SSL_CTX_new(c.TLS_server_method()),
-        } orelse return SslContextInitError.SslContextInitError;
+            Method.TLS => |ver| tls_ctx_label: {
+                const ctx: *c.SSL_CTX = c.SSL_CTX_new(c.TLS_server_method())
+                    orelse return SslContextInitError.SslContextInitError;
+
+                const c_ver: c_int = switch (ver) {
+                    TlsVersion.v1 => c.TLS1_VERSION,
+                    TlsVersion.v1_1 => c.TLS1_1_VERSION,
+                    TlsVersion.v1_2 => c.TLS1_2_VERSION,
+                    TlsVersion.v1_3 => c.TLS1_3_VERSION,
+                };
+
+                if (c.SSL_CTX_set_min_proto_version(ctx, c_ver) != 1) {
+                    // SAFETY: Since we use valid constants, set must complete successfully
+                    unreachable;
+                }
+
+                break :tls_ctx_label ctx;
+            },
+        };
 
         if (options.verification) |verification| {
             var mode: c_int = c.SSL_VERIFY_PEER;
@@ -111,10 +140,10 @@ pub const SslServerContext = struct {
             if (verification.verify_post_handshake) {
                 mode |= c.SSL_VERIFY_POST_HANDSHAKE;
             }
-
             c.SSL_CTX_set_verify(ctx, mode, null);
 
-            const store: *c.X509_STORE = c.SSL_CTX_get_cert_store(ctx) orelse return SslContextInitError.MissingX509Store;
+            // SAFETY: Since ctx was created inside of this function, it must contain valid X509_STORE pointer
+            const store: *c.X509_STORE = c.SSL_CTX_get_cert_store(ctx) orelse unreachable;
             try loadBundleIntoX509Store(store, &verification.bundle);
         }
         else {
@@ -150,13 +179,31 @@ pub const SslClientContext = struct {
     // Doesn't get ownership over any of the values in options
     pub fn init(options: Options) SslContextInitError!SslClientContext {
         const ctx: *c.SSL_CTX = switch (options.method) {
-            Method.TLS => c.SSL_CTX_new(c.TLS_client_method()),
-        } orelse return SslContextInitError.SslContextInitError;
+            Method.TLS => |ver| tls_ctx_label: {
+                const ctx: *c.SSL_CTX = c.SSL_CTX_new(c.TLS_client_method())
+                    orelse return SslContextInitError.SslContextInitError;
+
+                const c_ver: c_int = switch (ver) {
+                    TlsVersion.v1 => c.TLS1_VERSION,
+                    TlsVersion.v1_1 => c.TLS1_1_VERSION,
+                    TlsVersion.v1_2 => c.TLS1_2_VERSION,
+                    TlsVersion.v1_3 => c.TLS1_3_VERSION,
+                };
+
+                if (c.SSL_CTX_set_min_proto_version(ctx, c_ver) != 1) {
+                    // SAFETY: Since we use valid constants, set must complete successfully
+                    unreachable;
+                }
+
+                break :tls_ctx_label ctx;
+            },
+        };
 
         if (options.verification) |verification| {
             c.SSL_CTX_set_verify(ctx, c.SSL_VERIFY_PEER, null);
 
-            const store: *c.X509_STORE = c.SSL_CTX_get_cert_store(ctx) orelse return SslContextInitError.MissingX509Store;
+            // SAFETY: Since ctx was created inside of this function, it must contain valid X509_STORE pointer
+            const store: *c.X509_STORE = c.SSL_CTX_get_cert_store(ctx) orelse unreachable;
             try loadBundleIntoX509Store(store, &verification.bundle);
         }
         else {
