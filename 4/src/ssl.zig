@@ -1,6 +1,8 @@
 const std = @import("std");
 const c = @import("c");
 
+const Bundle = std.crypto.Certificate.Bundle;
+
 pub const SslDiagnostic = struct {
     err: c_ulong,
 
@@ -24,7 +26,7 @@ pub const SslDiagnostic = struct {
 
     // Returns a slice backed by buf with error message
     pub fn getMessage(self: *const SslDiagnostic, buf: []u8) []const u8 {
-        c.ERR_error_string_n(self.err, buf.ptr, buf.len);
+        c.ERR_error_string_n(self.err, buf.ptr, @intCast(buf.len));
 
         // SAFETY: OpenSSL must make buf be a null-terminated string even if error doesn't fit to buf
         const len = std.mem.findScalar(u8, buf, 0) orelse unreachable;
@@ -38,15 +40,53 @@ const SslMethod = enum {
     TLS,
 };
 
+pub const x509StoreError = error {
+    DERToX509ConversionError,
+    StoreFailed,
+};
+
+// Doesn't pass ownersip over bundle to store!!
+fn loadBundleIntoX509Store(store: *c.X509_STORE, bundle: *const Bundle) x509StoreError!void {
+    var it = bundle.map.valueIterator();
+    while (it.next()) |offset_ptr| {
+        const start_offset: usize = offset_ptr.*;
+        // Since we don't know the size of this DER object
+        // and it's contained in the DER itself,
+        // we just pass this blob to the parse function
+        // and it will parse single DER
+        const remaining_der = bundle.bytes.items[start_offset..];
+
+        var ptr: [*c]const u8 = remaining_der.ptr;
+        const x509: *c.X509 = c.d2i_X509(null, &ptr, @intCast(remaining_der.len)) orelse {
+            return x509StoreError.DERToX509ConversionError;
+        };
+        // Since x509 is ref-counted and
+        // the counter will be incremented after we pass it to the store
+        // we need to free out reference
+        defer c.X509_free(x509);
+
+        if (c.X509_STORE_add_cert(store, x509) != 1) {
+            return x509StoreError.StoreFailed;
+        }
+    }
+}
+
+pub const SslContextInitError = x509StoreError || error{SslContextInitError, MissingX509Store};
+
 pub const SslServerContext = struct {
     ctx: *c.SSL_CTX,
 
     pub const Method = SslMethod;
 
-    pub const Verification = packed struct {
+    // See SSL_CTX_set_verify(3ssl)
+    pub const VerificationMode = packed struct {
         verify_fail_if_no_peer_cert: bool,
         verify_client_once: bool,
         verify_post_handshake: bool,
+    };
+    pub const Verification = struct {
+        mode: VerificationMode,
+        bundle: Bundle,
     };
 
     pub const Options = struct {
@@ -54,12 +94,13 @@ pub const SslServerContext = struct {
         verification: ?Verification,
     };
 
-    pub fn init(options: Options) !SslServerContext {
+    // Doesn't get ownership over any of the values in options
+    pub fn init(options: Options) SslContextInitError!SslServerContext {
         const ctx: *c.SSL_CTX = switch (options.method) {
             Method.TLS => c.SSL_CTX_new(c.TLS_server_method()),
-        } orelse return error.SslContextInitError;
+        } orelse return SslContextInitError.SslContextInitError;
 
-        const mode: c_int = if (options.verification) |verification| mode_label: {
+        if (options.verification) |verification| {
             var mode: c_int = c.SSL_VERIFY_PEER;
             if (verification.verify_fail_if_no_peer_cert) {
                 mode |= c.SSL_VERIFY_FAIL_IF_NO_PEER_CERT;
@@ -71,9 +112,14 @@ pub const SslServerContext = struct {
                 mode |= c.SSL_VERIFY_POST_HANDSHAKE;
             }
 
-            break :mode_label mode;
-        } else c.SSL_VERIFY_NONE;
-        c.SSL_CTX_set_verify(ctx, mode, null);
+            c.SSL_CTX_set_verify(ctx, mode, null);
+
+            const store: *c.X509_STORE = c.SSL_CTX_get_cert_store(ctx) orelse return SslContextInitError.MissingX509Store;
+            try loadBundleIntoX509Store(store, &verification.bundle);
+        }
+        else {
+            c.SSL_CTX_set_verify(ctx, c.SSL_VERIFY_NONE, null);
+        }
 
         return SslServerContext{
             .ctx = ctx,
@@ -90,20 +136,32 @@ pub const SslClientContext = struct {
 
     pub const Method = SslMethod;
 
-    pub const Verification = struct {};
+    // No verification mode for client, only verify/don't verify
+    // See SSL_CTX_set_verify(3ssl)
+    pub const Verification = struct {
+        bundle: Bundle,
+    };
 
     pub const Options = struct {
         method: Method,
         verification: ?Verification,
     };
 
-    pub fn init(options: Options) !SslClientContext {
+    // Doesn't get ownership over any of the values in options
+    pub fn init(options: Options) SslContextInitError!SslClientContext {
         const ctx: *c.SSL_CTX = switch (options.method) {
             Method.TLS => c.SSL_CTX_new(c.TLS_client_method()),
-        } orelse return error.SslContextInitError;
+        } orelse return SslContextInitError.SslContextInitError;
 
-        const mode: c_int = if (options.verification) |_| c.SSL_VERIFY_PEER else c.SSL_VERIFY_NONE;
-        c.SSL_CTX_set_verify(ctx, mode, null);
+        if (options.verification) |verification| {
+            c.SSL_CTX_set_verify(ctx, c.SSL_VERIFY_PEER, null);
+
+            const store: *c.X509_STORE = c.SSL_CTX_get_cert_store(ctx) orelse return SslContextInitError.MissingX509Store;
+            try loadBundleIntoX509Store(store, &verification.bundle);
+        }
+        else {
+            c.SSL_CTX_set_verify(ctx, c.SSL_VERIFY_NONE, null);
+        }
 
         return SslClientContext{
             .ctx = ctx,
