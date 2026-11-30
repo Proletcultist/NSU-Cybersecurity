@@ -96,6 +96,7 @@ pub const SslServerContext = struct {
         verify_client_once: bool,
         verify_post_handshake: bool,
     };
+    // Doesn't take ownership over bundle
     pub const Verification = struct {
         mode: VerificationMode,
         bundle: Bundle,
@@ -106,12 +107,12 @@ pub const SslServerContext = struct {
         verification: ?Verification,
     };
 
-    // Doesn't get ownership over any of the values in options
     pub fn init(options: Options) SslContextInitError!SslServerContext {
         const ctx: *c.SSL_CTX = switch (options.method) {
             Method.TLS => |ver| tls_ctx_label: {
                 const ctx: *c.SSL_CTX = c.SSL_CTX_new(c.TLS_server_method())
                     orelse return SslContextInitError.SslContextInitError;
+                errdefer c.SSL_CTX_free(ctx);
 
                 const c_ver: c_int = switch (ver) {
                     TlsVersion.v1 => c.TLS1_VERSION,
@@ -128,6 +129,7 @@ pub const SslServerContext = struct {
                 break :tls_ctx_label ctx;
             },
         };
+        errdefer c.SSL_CTX_free(ctx);
 
         if (options.verification) |verification| {
             var mode: c_int = c.SSL_VERIFY_PEER;
@@ -167,6 +169,7 @@ pub const SslClientContext = struct {
 
     // No verification mode for client, only verify/don't verify
     // See SSL_CTX_set_verify(3ssl)
+    // Doesn't take ownership over bundle
     pub const Verification = struct {
         bundle: Bundle,
     };
@@ -176,12 +179,12 @@ pub const SslClientContext = struct {
         verification: ?Verification,
     };
 
-    // Doesn't get ownership over any of the values in options
     pub fn init(options: Options) SslContextInitError!SslClientContext {
         const ctx: *c.SSL_CTX = switch (options.method) {
             Method.TLS => |ver| tls_ctx_label: {
                 const ctx: *c.SSL_CTX = c.SSL_CTX_new(c.TLS_client_method())
                     orelse return SslContextInitError.SslContextInitError;
+                errdefer c.SSL_CTX_free(ctx);
 
                 const c_ver: c_int = switch (ver) {
                     TlsVersion.v1 => c.TLS1_VERSION,
@@ -198,6 +201,7 @@ pub const SslClientContext = struct {
                 break :tls_ctx_label ctx;
             },
         };
+        errdefer c.SSL_CTX_free(ctx);
 
         if (options.verification) |verification| {
             c.SSL_CTX_set_verify(ctx, c.SSL_VERIFY_PEER, null);
@@ -218,4 +222,70 @@ pub const SslClientContext = struct {
     pub fn deinit(self: *const SslClientContext) void {
         c.SSL_CTX_free(self.ctx);
     }
+};
+
+pub const SslClientStream = struct {
+    io: std.Io,
+    stream: std.Io.net.Stream,
+    ssl: *c.SSL,
+    rbio: *c.BIO,
+    wbio: *c.BIO,
+
+    pub const X509HostVerificationFlags = SslX509HostVerificationFlags;
+
+    // TODO: Add option to override options from ctx
+    // Upgrade the tcp connection to ssl connection
+    pub fn init(
+        io: std.Io,
+        stream: std.Io.net.Stream,
+        ctx: *const SslClientContext,
+    ) !SslClientStream {
+        const ssl: *c.SSL = c.SSL_new(ctx) orelse return error.SslStreamInitError;
+        errdefer c.SSL_free(ssl);
+
+        var owning_rbio: bool = true;
+        const rbio: *c.BIO = c.BIO_new(c.BIO_s_mem()) orelse error.BioInitError;
+        errdefer if (owning_rbio) c.BIO_free(rbio);
+
+        var owning_wbio: bool = true;
+        const wbio: *c.BIO = c.BIO_new(c.BIO_s_mem()) orelse error.BioInitError;
+        errdefer if (owning_wbio) c.BIO_free(wbio);
+
+        // BIO_read must return -1 if it is empty (which indicates, that input isn't exceeded,
+        // but SSL will demand new data to be fed
+        if (c.BIO_set_mem_eof_return(rbio, -1) != 1) {
+            // SAFETY: This function fails only if rbio is datagram mem BIO
+            unreachable;
+        }
+        // Just in case :)
+        if (c.BIO_set_mem_eof_return(wbio, -1) != 1) {
+            // SAFETY: This function fails only if wbio is datagram mem BIO
+            unreachable;
+        }
+
+        // This function takes ownership over rbio and wbio
+        c.SSL_set_bio(ssl, rbio, wbio);
+        owning_rbio = false;
+        owning_wbio = false;
+
+        // TODO: Set verification flags and hostname
+        // TODO: Do handshake
+        return SslClientStream{
+            .io = io,
+            .stream = stream,
+            .ssl = ssl,
+            .rbio = rbio,
+            .wbio = wbio,
+        };
+    }
+
+    pub fn deinit(self: *const SslClientStream) void {
+        c.SSL_free(self.ssl);
+    }
+};
+
+pub const SslServerStream = struct {
+    ssl: *c.SSL,
+
+    // TODO: Implement
 };
