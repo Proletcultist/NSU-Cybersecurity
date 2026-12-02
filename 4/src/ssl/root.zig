@@ -1,0 +1,109 @@
+const std = @import("std");
+const c = @import("c");
+
+const Bundle = std.crypto.Certificate.Bundle;
+
+pub const Diagnostic = struct {
+    err: c_ulong,
+
+    fn init(err: c_ulong) Diagnostic {
+        return Diagnostic{
+            .err = err,
+        };
+    }
+
+    pub fn getNext() ?Diagnostic {
+        const err: c_ulong = c.ERR_get_error();
+
+        return if (err == 0) null else Diagnostic.init(err);
+    }
+
+    pub fn isFatal(self: *const Diagnostic) bool {
+        const is_fatal: c_int = c.ERR_FATAL_ERROR(self.err);
+
+        return if (is_fatal != 0) true else false;
+    }
+
+    // Returns a slice backed by buf with error message
+    pub fn getMessage(self: *const Diagnostic, buf: []u8) []const u8 {
+        c.ERR_error_string_n(self.err, buf.ptr, @intCast(buf.len));
+
+        // SAFETY: OpenSSL must make buf be a null-terminated string even if error doesn't fit to buf
+        const len = std.mem.findScalar(u8, buf, 0) orelse unreachable;
+        return buf[0..len];
+    }
+};
+
+// See SSL_CTX_NEW(3ssl)
+// Only TLS for now
+const MethodProtocol = enum {
+    TLS,
+};
+pub const TlsVersion = enum {
+    any,
+    v1,
+    v1_1,
+    v1_2,
+    v1_3,
+};
+// The protocol and the minimal version of it to use
+pub const Method = union(MethodProtocol)  {
+    TLS: TlsVersion,
+};
+
+pub const HostVerificationFlags = packed struct {
+    // See X509_check_host(3ssl)
+    always_check_subject: bool,
+    never_check_subject: bool,
+    no_wildcards: bool,
+    no_partial_wildcards: bool,
+    multi_label_wildcards: bool,
+    single_label_subdomains: bool,
+    // Will add dot at the start of domain passed to checker
+    // See X509_check_host(3ss)
+    accept_subdomains: bool,
+};
+
+// Options passed to every SslStream created from context
+pub const HostVerification = struct {
+    flags: HostVerificationFlags,
+    hostname: std.Io.net.HostName,
+};
+
+pub const x509StoreError = error {
+    DERToX509ConversionError,
+    AddCertError,
+};
+
+// Doesn't pass ownersip over bundle to store!!
+pub fn loadBundleIntoX509Store(store: *c.X509_STORE, bundle: *const Bundle) x509StoreError!void {
+    var it = bundle.map.valueIterator();
+    while (it.next()) |offset_ptr| {
+        const start_offset: usize = offset_ptr.*;
+        // Since we don't know the size of this DER object
+        // and it's contained in the DER itself,
+        // we just pass this blob to the parse function
+        // and it will parse single DER
+        const remaining_der = bundle.bytes.items[start_offset..];
+
+        var ptr: [*c]const u8 = remaining_der.ptr;
+        const x509: *c.X509 = c.d2i_X509(null, &ptr, @intCast(remaining_der.len))
+            orelse return x509StoreError.DERToX509ConversionError;
+        // Since x509 is ref-counted and
+        // the counter will be incremented after we pass it to the store
+        // we need to free out reference
+        defer c.X509_free(x509);
+
+        if (c.X509_STORE_add_cert(store, x509) != 1) {
+            return x509StoreError.AddCertError;
+        }
+    }
+}
+
+pub const ContextInitError = error {
+    CtxNewError,
+    DERToX509ConversionError,
+    AddCertError,
+};
+
+pub const client = @import("client.zig");

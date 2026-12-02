@@ -4,24 +4,36 @@ pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
 
-    const translate_c = b.addTranslateC(.{
-        .root_source_file = b.path("src/c.h"),
+    const ssl_translate_c = b.addTranslateC(.{
+        .root_source_file = b.path("src/ssl/c.h"),
         .target = target,
         .optimize = optimize,
         .link_libc = true,
     });
-    translate_c.linkSystemLibrary("ssl", .{});
-    translate_c.linkSystemLibrary("crypto", .{});
+    ssl_translate_c.linkSystemLibrary("ssl", .{});
+    ssl_translate_c.linkSystemLibrary("crypto", .{});
 
-    const mod = b.addModule("iot_server", .{
-        .root_source_file = b.path("src/root.zig"),
+    const ssl_mod = b.addModule("ssl", .{
+        .root_source_file = b.path("src/ssl/root.zig"),
         .target = target,
         .optimize = optimize,
         .link_libc = true,
         .imports = &.{
             .{
                 .name = "c",
-                .module = translate_c.createModule(),
+                .module = ssl_translate_c.createModule(),
+            },
+        },
+    });
+
+    const mod = b.addModule("iot_server", .{
+        .root_source_file = b.path("src/root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{
+                .name = "ssl",
+                .module = ssl_mod,
             },
         },
     });
