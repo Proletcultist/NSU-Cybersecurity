@@ -1,7 +1,7 @@
 const std = @import("std");
 const ssl = @import("ssl");
 
-const Bundle = std.crypto.Certificate.Bundle;
+const Bundle = ssl.Certificate.Bundle;
 
 const SslClientContext = ssl.SslClientContext;
 const SslDiagnostic = ssl.Diagnostic;
@@ -16,11 +16,11 @@ fn printAllSslDiagnostics() void {
     }
 }
 
-pub fn test_ssl(allocator: std.mem.Allocator, io: std.Io) !void {
+pub fn test_ssl(io: std.Io) !void {
     // Get system certificates
-    var bundle: Bundle = .empty;
-    try bundle.rescan(allocator, io, std.Io.Clock.real.now(io));
-    defer bundle.deinit(allocator);
+    var bundle = try Bundle.init();
+    defer bundle.deinit();
+    try bundle.loadOsDefaults();
 
     const ctx = ssl.client.ClientContext.init(.{
         .method = .{
@@ -29,8 +29,7 @@ pub fn test_ssl(allocator: std.mem.Allocator, io: std.Io) !void {
         .cert_verification = .{
             .bundle = bundle,
         },
-        .certificate = null,
-        .extra_certificates = null,
+        .credentials = null,
     }) catch |err| {
         printAllSslDiagnostics();
         return err;
@@ -44,6 +43,8 @@ pub fn test_ssl(allocator: std.mem.Allocator, io: std.Io) !void {
     const host_name = try std.Io.net.HostName.init(host);
     var tcp = try host_name.connect(io, port, .{ .mode = .stream });
     defer tcp.close(io);
+
+    std.debug.print("Connected!!\n", .{});
 
     var conn = try ssl.client.ClientStream.init(io, tcp, &ctx, .{
        .sni = host_name,

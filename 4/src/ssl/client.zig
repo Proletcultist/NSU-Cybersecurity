@@ -2,11 +2,11 @@ const std = @import("std");
 const c = @import("c");
 const ssl = @import("root.zig");
 
-const Certificate = std.crypto.Certificate;
-const Bundle = Certificate.Bundle;
-
 pub const ClientContext = struct {
     ctx: *c.SSL_CTX,
+
+    const Certificate = ssl.Certificate;
+    const Bundle = ssl.Certificate.Bundle;
 
     pub const TlsVersion = ssl.TlsVersion;
     pub const Method = ssl.Method;
@@ -15,18 +15,23 @@ pub const ClientContext = struct {
 
     // No verification mode for client, only verify/don't verify
     // See SSL_CTX_set_verify(3ssl)
-    // Doesn't take ownership over bundle
     pub const CertVerification = struct {
         bundle: Bundle,
+    };
+    
+    pub const Credentials = struct {
+        certificate: Certificate,
+        extra_certificates: []Certificate,
     };
 
     pub const Options = struct {
         method: Method,
         cert_verification: ?CertVerification,
-        certificate: ?Certificate,
-        extra_certificates: ?[]const Certificate,
+        credentials: ?Credentials,
     };
 
+    // Doesn't take ownership over anything in options
+    // bundle and certificates still must be deinited by caller
     pub fn init(options: Options) ContextInitError!ClientContext {
         const ctx: *c.SSL_CTX = switch (options.method) {
             Method.TLS => |ver| tls_ctx_label: {
@@ -55,35 +60,28 @@ pub const ClientContext = struct {
         if (options.cert_verification) |verification| {
             c.SSL_CTX_set_verify(ctx, c.SSL_VERIFY_PEER, null);
 
-            const store: *c.X509_STORE = c.SSL_CTX_get_cert_store(ctx) orelse unreachable;
-            try ssl.loadBundleIntoX509Store(store, &verification.bundle);
+            // Since SSL_CTX_set_cert_store takes ownership over store - increment ref counter
+            const bundle_copy = try verification.bundle.upRef();
+            c.SSL_CTX_set_cert_store(ctx, bundle_copy.store);
         }
         else {
             c.SSL_CTX_set_verify(ctx, c.SSL_VERIFY_NONE, null);
         }
 
         // TODO: Also load private key and verify it
-        if (options.certificate) |cert| {
-            var ptr: [*c]const u8 = cert.buffer.ptr;
-            const x509: *c.X509 = c.d2i_X509(null, &ptr, @intCast(cert.buffer.len)) 
-                orelse return ContextInitError.DERToX509ConversionError;
-            defer c.X509_free(x509);
-
-            if (c.SSL_CTX_use_certificate(ctx, x509) != 1) {
+        if (options.credentials) |creds| {
+            // Load subject certificate
+            if (c.SSL_CTX_use_certificate(ctx, creds.certificate.cert) != 1) {
                 return ContextInitError.AddCertError;
             }
-        }
 
-        if (options.extra_certificates) |extra_certs| {
-            for (extra_certs) |cert| {
-                var ptr: [*c]const u8 = cert.buffer.ptr;
-                const x509: *c.X509 = c.d2i_X509(null, &ptr, @intCast(cert.buffer.len)) 
-                    orelse return ContextInitError.DERToX509ConversionError;
+            // Load certificates chain
+            for (creds.extra_certificates) |cert| {
                 // The add_extra_chain_cert will take ownership over certificate (wtf)
-                // So, free the cert only on error
-                errdefer c.X509_free(x509);
+                // So, increment ref counter
+                const cert_copy = try cert.upRef();
 
-                if (c.SSL_CTX_add_extra_chain_cert(ctx, x509) != 1) {
+                if (c.SSL_CTX_add_extra_chain_cert(ctx, cert_copy.cert) != 1) {
                     return ContextInitError.AddCertError;
                 }
             }
