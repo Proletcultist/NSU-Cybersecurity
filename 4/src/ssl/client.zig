@@ -59,10 +59,7 @@ pub const ClientContext = struct {
 
         if (options.cert_verification) |verification| {
             c.SSL_CTX_set_verify(ctx, c.SSL_VERIFY_PEER, null);
-
-            // Since SSL_CTX_set_cert_store takes ownership over store - increment ref counter
-            const bundle_copy = try verification.bundle.upRef();
-            c.SSL_CTX_set_cert_store(ctx, bundle_copy.store);
+            c.SSL_CTX_set1_cert_store(ctx, verification.bundle.store);
         }
         else {
             c.SSL_CTX_set_verify(ctx, c.SSL_VERIFY_NONE, null);

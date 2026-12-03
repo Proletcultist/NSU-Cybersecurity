@@ -1,11 +1,14 @@
 const std = @import("std");
 const ssl = @import("ssl");
 
+const Certificate = ssl.Certificate;
 const Bundle = ssl.Certificate.Bundle;
 
 const SslClientContext = ssl.SslClientContext;
 const SslDiagnostic = ssl.Diagnostic;
 const TlsVersion = ssl.TlsVersion;
+
+const bios = ssl.bios;
 
 fn printAllSslDiagnostics() void {
     var buf: [256]u8 = undefined;
@@ -17,6 +20,23 @@ fn printAllSslDiagnostics() void {
 }
 
 pub fn test_ssl(io: std.Io) !void {
+    const file = try std.Io.Dir.cwd().openFile(io, "mapem.pem", .{ .mode = .read_only });
+    defer file.close(io);
+
+    var buffer: [4096]u8 = undefined;
+    var reader = file.reader(io, &buffer);
+
+    const bio_meth = try bios.ReaderBIOMethod.init();
+    defer bio_meth.deinit();
+    const reader_bio = try bio_meth.createReaderBIO(&reader.interface);
+    defer reader_bio.deinit();
+
+    const cert = Certificate.fromPEM(reader_bio, null, null) catch |err| {
+        printAllSslDiagnostics();
+        return err;
+    };
+    defer cert.deinit();
+
     // Get system certificates
     var bundle = try Bundle.init();
     defer bundle.deinit();

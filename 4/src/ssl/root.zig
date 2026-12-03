@@ -1,5 +1,6 @@
 const std = @import("std");
 const c = @import("c");
+pub const bios = @import("bio.zig");
 
 // See SSL_CTX_NEW(3ssl)
 // Only TLS for now
@@ -44,6 +45,13 @@ pub const ContextInitError = error {
 };
 
 pub const client = @import("client.zig");
+
+// rwflag is set if writing and not set if reading
+const PasswordCb = *const fn(buffer: []u8, rwflag: bool, userdata: ?*anyopaque) anyerror!usize;
+const PasswordCbData = struct {
+    userdata: ?*anyopaque,
+    backing_cb: PasswordCb,
+};
 
 // Ref counter private RSA key
 // pub const PrivateKey = struct {
@@ -92,15 +100,35 @@ pub const Certificate = struct {
         }
     };
 
-    pub fn fromDER(bytes: []const u8) !Certificate {
-        const cert_len = bytes.len;
-        var cert_ptr: [*c]const u8 = bytes.ptr;
-        const x509: *c.X509 = c.d2i_X509(null, &cert_ptr, @intCast(cert_len))
-            orelse return error.DERToX509ConversionError;
+    pub fn fromPEM(readerBIO: bios.ReaderBIOMethod.ReaderBIO, password_cb: ?PasswordCb, userdata: ?*anyopaque) !Certificate {
+        const res = if (password_cb) |pcb| blk: {
+            var udata = PasswordCbData {
+                .userdata = userdata,
+                .backing_cb = pcb,
+            };
 
-        return Certificate {
-            .cert = x509,
-        };
+            break :blk c.PEM_read_bio_X509(
+                       readerBIO.bio, null,
+                       password_cb_impl, &udata,
+            );
+        } else c.PEM_read_bio_X509(readerBIO.bio, null, null, null);
+
+        return if (res) |ptr| .{ .cert = ptr } 
+               else error.PEMReadingError;
+    }
+
+    fn password_cb_impl(buf_ptr_raw: [*c]u8, size: c_int, rwflag_raw: c_int, userdata_raw: ?*anyopaque) callconv(.c) c_int {
+        const buf_ptr = buf_ptr_raw orelse return -1;
+        const userdata = userdata_raw orelse return -1;
+        const rwflag = if (rwflag_raw == 0) false else true;
+
+        const password_cb_data: *PasswordCbData = @ptrCast(@alignCast(userdata));
+        const buf = buf_ptr[0..@intCast(size)];
+
+        const res = password_cb_data.backing_cb(buf, rwflag, password_cb_data.userdata)
+            catch return -1;
+
+        return @intCast(res);
     }
 
     pub fn upRef(self: Certificate) !Certificate {
