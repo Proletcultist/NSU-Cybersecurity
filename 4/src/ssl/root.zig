@@ -42,6 +42,7 @@ pub const ContextInitError = error {
     CtxNewError,
     UpRefError,
     AddCertError,
+    UsePrivateKeyError,
 };
 
 pub const client = @import("client.zig");
@@ -53,10 +54,54 @@ const PasswordCbData = struct {
     backing_cb: PasswordCb,
 };
 
+fn password_cb_impl(buf_ptr_raw: [*c]u8, size: c_int, rwflag_raw: c_int, userdata_raw: ?*anyopaque) callconv(.c) c_int {
+    const buf_ptr = buf_ptr_raw orelse return -1;
+    const userdata = userdata_raw orelse return -1;
+    const rwflag = if (rwflag_raw == 0) false else true;
+
+    const password_cb_data: *PasswordCbData = @ptrCast(@alignCast(userdata));
+    const buf = buf_ptr[0..@intCast(size)];
+
+    const res = password_cb_data.backing_cb(buf, rwflag, password_cb_data.userdata)
+        catch return -1;
+
+    return @intCast(res);
+}
+
 // Ref counter private RSA key
-// pub const PrivateKey = struct {
-//     key: *c.EVP_PKEY,
-// };
+pub const PrivateKey = struct {
+    key: *c.EVP_PKEY,
+
+    pub fn fromPEM(readerBIO: bios.ReaderBIOMethod.ReaderBIO, password_cb: ?PasswordCb, userdata: ?*anyopaque) !PrivateKey {
+        const res = if (password_cb) |pcb| blk: {
+            var udata = PasswordCbData {
+                .userdata = userdata,
+                .backing_cb = pcb,
+            };
+
+            break :blk c.PEM_read_bio_PrivateKey(
+                       readerBIO.bio, null,
+                       password_cb_impl, &udata,
+            );
+        } else c.PEM_read_bio_PrivateKey(readerBIO.bio, null, null, null);
+
+        return if (res) |ptr| .{ .key = ptr } 
+               else error.PEMReadingError;
+    }
+
+    pub fn upRef(self: PrivateKey) !PrivateKey {
+        if (c.EVP_PKEY_up_ref(self.key) != 1) {
+            return error.UpRefError;
+        }
+        return PrivateKey {
+            .key = self.key,
+        };
+    }
+
+    pub fn deinit(self: PrivateKey) void {
+        c.EVP_PKEY_free(self.key);
+    }
+};
 
 // Ref counted X509 certificate
 pub const Certificate = struct {
@@ -115,20 +160,6 @@ pub const Certificate = struct {
 
         return if (res) |ptr| .{ .cert = ptr } 
                else error.PEMReadingError;
-    }
-
-    fn password_cb_impl(buf_ptr_raw: [*c]u8, size: c_int, rwflag_raw: c_int, userdata_raw: ?*anyopaque) callconv(.c) c_int {
-        const buf_ptr = buf_ptr_raw orelse return -1;
-        const userdata = userdata_raw orelse return -1;
-        const rwflag = if (rwflag_raw == 0) false else true;
-
-        const password_cb_data: *PasswordCbData = @ptrCast(@alignCast(userdata));
-        const buf = buf_ptr[0..@intCast(size)];
-
-        const res = password_cb_data.backing_cb(buf, rwflag, password_cb_data.userdata)
-            catch return -1;
-
-        return @intCast(res);
     }
 
     pub fn upRef(self: Certificate) !Certificate {

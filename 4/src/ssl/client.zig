@@ -7,6 +7,7 @@ pub const ClientContext = struct {
 
     const Certificate = ssl.Certificate;
     const Bundle = ssl.Certificate.Bundle;
+    const PrivateKey = ssl.PrivateKey;
 
     pub const TlsVersion = ssl.TlsVersion;
     pub const Method = ssl.Method;
@@ -21,6 +22,7 @@ pub const ClientContext = struct {
     
     pub const Credentials = struct {
         certificate: Certificate,
+        private_key: PrivateKey,
         extra_certificates: []Certificate,
     };
 
@@ -65,11 +67,14 @@ pub const ClientContext = struct {
             c.SSL_CTX_set_verify(ctx, c.SSL_VERIFY_NONE, null);
         }
 
-        // TODO: Also load private key and verify it
         if (options.credentials) |creds| {
             // Load subject certificate
             if (c.SSL_CTX_use_certificate(ctx, creds.certificate.cert) != 1) {
                 return ContextInitError.AddCertError;
+            }
+
+            if (c.SSL_CTX_use_PrivateKey(ctx, creds.private_key.key) != 1) {
+                return ContextInitError.UsePrivateKeyError;
             }
 
             // Load certificates chain

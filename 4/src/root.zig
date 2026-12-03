@@ -3,6 +3,7 @@ const ssl = @import("ssl");
 
 const Certificate = ssl.Certificate;
 const Bundle = ssl.Certificate.Bundle;
+const PrivateKey = ssl.PrivateKey;
 
 const SslClientContext = ssl.SslClientContext;
 const SslDiagnostic = ssl.Diagnostic;
@@ -36,6 +37,18 @@ pub fn test_ssl(io: std.Io) !void {
         return err;
     };
     defer cert.deinit();
+
+    const pk_file = try std.Io.Dir.cwd().openFile(io, "pkey.pem", .{ .mode = .read_only });
+    defer pk_file.close(io);
+    var pk_reader = pk_file.reader(io, &buffer);
+    const pk_reader_bio = try bio_meth.createReaderBIO(&pk_reader.interface);
+    defer pk_reader_bio.deinit();
+
+    const pkey = PrivateKey.fromPEM(pk_reader_bio, null, null) catch |err| {
+        printAllSslDiagnostics();
+        return err;
+    };
+    defer pkey.deinit();
 
     // Get system certificates
     var bundle = try Bundle.init();
