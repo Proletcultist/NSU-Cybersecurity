@@ -4,36 +4,28 @@ pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
 
-    const ssl_translate_c = b.addTranslateC(.{
-        .root_source_file = b.path("src/ssl/c.h"),
+    const zio = b.dependency("zio", .{
         .target = target,
         .optimize = optimize,
-        .link_libc = true,
-    });
-    ssl_translate_c.linkSystemLibrary("ssl", .{});
-    ssl_translate_c.linkSystemLibrary("crypto", .{});
-
-    const ssl_mod = b.addModule("ssl", .{
-        .root_source_file = b.path("src/ssl/root.zig"),
-        .target = target,
-        .optimize = optimize,
-        .link_libc = true,
-        .imports = &.{
-            .{
-                .name = "c",
-                .module = ssl_translate_c.createModule(),
-            },
-        },
     });
 
-    const mod = b.addModule("iot_server", .{
+    const ztls = b.dependency("ztls", .{ 
+            .target = target,
+            .optimize = optimize,
+    });
+
+    const iot_server = b.addModule("iot_server", .{
         .root_source_file = b.path("src/root.zig"),
         .target = target,
         .optimize = optimize,
         .imports = &.{
             .{
-                .name = "ssl",
-                .module = ssl_mod,
+                .name = "zio",
+                .module = zio.module("zio"),
+            },
+            .{
+                .name = "ztls",
+                .module = ztls.module("ztls"),
             },
         },
     });
@@ -47,7 +39,7 @@ pub fn build(b: *std.Build) void {
             .imports = &.{
                 .{ 
                     .name = "iot_server", 
-                    .module = mod, 
+                    .module = iot_server, 
                 },
             },
         }),
@@ -65,7 +57,7 @@ pub fn build(b: *std.Build) void {
     run_cmd.addPassthruArgs();
 
     const mod_tests = b.addTest(.{
-        .root_module = mod,
+        .root_module = iot_server,
     });
 
     const run_mod_tests = b.addRunArtifact(mod_tests);
