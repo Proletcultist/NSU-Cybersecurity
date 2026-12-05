@@ -88,8 +88,10 @@ pub const IotServer = struct {
             };
             new_node.*.node = .{};
             new_node.*.future = try io.concurrent(ConnectionHandler.run, .{&new_node.*.handler, io});
+            errdefer new_node.*.future.cancel() catch {};
 
             self.active_connections.prepend(&new_node.*.node);
+            errdefer self.active_connections.remove(&new_node.*.node);
 
             return new_node;
         }
