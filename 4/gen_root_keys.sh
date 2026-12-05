@@ -5,6 +5,7 @@ KEY_FILENAME=key.pem
 CERT_FILENAME=cert.pem
 
 SERVER_CERT_OUTPUT=server/resources/cert.der
+DEVICE_CERT_OUTPUT=test_client/resources/cert.der
 
 mkdir "$KEYS_DIR"
 openssl req \
@@ -18,3 +19,4 @@ openssl req \
         -out "$KEYS_DIR/$CERT_FILENAME"
 
 openssl x509 -in "$KEYS_DIR/$CERT_FILENAME" -outform DER -out "$SERVER_CERT_OUTPUT"
+openssl x509 -in "$KEYS_DIR/$CERT_FILENAME" -outform DER -out "$DEVICE_CERT_OUTPUT"

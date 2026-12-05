@@ -4,9 +4,21 @@ pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
 
+    const ztls = b.dependency("ztls", .{
+        .target = target,
+        .optimize = optimize, 
+    });
+
     const mod = b.addModule("test_client", .{
         .root_source_file = b.path("src/root.zig"),
         .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "ztls", .module = ztls.module("ztls") },
+        },
+    });
+    mod.addAnonymousImport("root_certificate.der", .{
+        .root_source_file = b.path("resources/cert.der"),
     });
 
     const exe = b.addExecutable(.{

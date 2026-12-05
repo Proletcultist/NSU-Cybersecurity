@@ -11,7 +11,7 @@ pub const IotServer = struct {
 
     pub const ConnectionError = struct {
         handler: *ConnectionHandler,
-        connection_error: ConnectionHandler.Error,
+        connection_error: anyerror,
     };
 
     pub const Msg = union(enum) {
@@ -43,12 +43,12 @@ pub const IotServer = struct {
 
         fn send_msg(self: *ConnectionHandler, io: std.Io, msg: Msg) std.Io.Cancelable!void {
             self.target_msg_queue.putOne(io, msg) catch |err| switch (err) {
-                std.Io.QueueClosedError.Closed => unreachable, // ConnectionPool must cancel all connections before server will close queue
-                std.Io.Cancelable.Canceled => |cancelation| return cancelation,
+                error.Closed => unreachable, // ConnectionPool must cancel all connections before server will close queue
+                error.Canceled => |cancelation| return cancelation,
             };
         }
 
-        fn run_impl(self: *ConnectionHandler, io: std.Io, alloc: std.mem.Allocator) (std.Io.Cancelable || Error)!void {
+        fn run_impl(self: *ConnectionHandler, io: std.Io, alloc: std.mem.Allocator) anyerror!void {
             // TODO: Implement
             defer self.stream.close(io);
 
@@ -68,19 +68,20 @@ pub const IotServer = struct {
                     .auth_type = .require,
                 },
                 .alpn_protocols = &.{ PROTOCOL_VERSION_NAME },
-            }) catch return Error.Aboba;
+            }) catch |err| return err;
             defer conn.deinit();
 
             // TODO: Create two coroutines for reading and writing
             // Since both of them can return only on error or cancellation
             // wait for either one of them to return, cancel another and return
             while (true) {
+                try io.sleep(.fromSeconds(60), .awake);
             }
         }
 
         pub fn run(self: *ConnectionHandler, io: std.Io, alloc: std.mem.Allocator) void {
             self.run_impl(io, alloc) catch |err| switch (err) {
-                std.Io.Cancelable.Canceled => return,
+                error.Canceled => return,
                 else => |connection_err| {
                     self.send_msg(io, Msg {
                         .connection_error = .{
@@ -219,13 +220,13 @@ pub const IotServer = struct {
             while (true) {
                 // TODO: Maybe send some message to log if error occures
                 const stream = server.accept(io) catch |err| switch (err) {
-                    std.Io.Cancelable.Canceled => break,
+                    error.Canceled => break,
                     else => continue,
                 };
                 _ = self.connections_pool.allocateConnectionHandler(io, stream) catch |err| {
                     stream.close(io);
                     switch (err) {
-                        std.Io.Cancelable.Canceled => break,
+                        error.Canceled => break,
                         else => continue,
                     }
                 };
@@ -247,8 +248,8 @@ pub const IotServer = struct {
 
     fn send_stop(io: std.Io, queue: *std.Io.Queue(Msg)) void {
         queue.putOne(io, Msg{ .stop = {} }) catch |err| switch (err) {
-            std.Io.QueueClosedError.Closed => unreachable, // Server must cancel all connections before closing queue
-            std.Io.Cancelable.Canceled => return,
+            error.Closed => unreachable, // Server must cancel all connections before closing queue
+            error.Canceled => return,
         };
     }
 
