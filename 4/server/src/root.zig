@@ -34,7 +34,7 @@ pub fn test_ssl(allocator: std.mem.Allocator) !void {
             var connections_pool: std.heap.MemoryPool(IotServer.ConnectionsPoolNode) = .empty;
             defer connections_pool.deinit(allocator);
 
-            try iot_server.run(io, allocator, &connections_pool);
+            try iot_server.run(io, allocator, allocator, &connections_pool);
         },
         .ReleaseFast, .ReleaseSmall, .ReleaseSafe => { 
             const pool_size: usize = 128;
@@ -46,7 +46,7 @@ pub fn test_ssl(allocator: std.mem.Allocator) !void {
             var connections_pool: std.heap.MemoryPool(IotServer.ConnectionsPoolNode) = try .initCapacity(alloc, pool_size);
             defer connections_pool.deinit(alloc);
 
-            try iot_server.run(io, alloc, &connections_pool);
+            try iot_server.run(io, allocator, alloc, &connections_pool);
         },
     }
 }
