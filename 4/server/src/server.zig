@@ -70,16 +70,16 @@ pub const IotServer = struct {
                         const prefix = "iot://device/";
 
                         if (!std.mem.startsWith(u8, uri, prefix)) {
-                            return error.InvalidDeviceURI;
+                            continue;
                         }
 
-                        return std.fmt.parseInt(u32, uri[prefix.len..], 10) catch return error.MalformedId;
+                        return std.fmt.parseInt(u32, uri[prefix.len..], 10) catch continue;
                     },
                     else => continue,
                 }
             }
 
-            return error.NoDeviceURI;
+            return error.NoValidDeviceURI;
         }
 
         fn run_impl(self: *ConnectionHandler, io: std.Io, alloc: std.mem.Allocator) !void {
@@ -185,55 +185,50 @@ pub const IotServer = struct {
                 try self.pool_mtx.lock(io);
                 defer self.pool_mtx.unlock(io);
 
-                break :pool_blk try self.pool.create(self.alloc);
+                const new_node = try self.pool.create(self.alloc);
+                // TODO Create a message queue for connection
+                new_node.*.handler = .{
+                    .stream = stream,
+                    .auth = self.handler_options.auth,
+                    .trust = self.handler_options.trust,
+                    .target_msg_queue = self.handler_options.target_msg_queue,
+                };
+                new_node.*.node = .{};
+
+                self.active_connections.prepend(&new_node.*.node);
+                break :pool_blk new_node;
             };
             errdefer {
                 self.pool_mtx.lockUncancelable(io);
                 defer self.pool_mtx.unlock(io);
 
+                self.active_connections.remove(&new_node.*.node);
                 self.pool.destroy(new_node);
             }
 
-            // TODO Create a message queue for connection
-            new_node.*.handler = .{
-                .stream = stream,
-                .auth = self.handler_options.auth,
-                .trust = self.handler_options.trust,
-                .target_msg_queue = self.handler_options.target_msg_queue,
-            };
-            new_node.*.node = .{};
             new_node.*.future = try io.concurrent(ConnectionHandler.run, .{
                 &new_node.*.handler, io, self.handler_options.alloc
             });
-            errdefer new_node.*.future.cancel(io);
-
-
-            try self.pool_mtx.lock(io);
-            defer self.pool_mtx.unlock(io);
-            self.active_connections.prepend(&new_node.*.node);
-
             return &new_node.*.handler;
         }
 
         pub fn disposeConnectionHandler(self: *ConnectionsPool, io: std.Io, handler: *ConnectionHandler) std.Io.Cancelable!void {
             var pool_node: *PoolNode = @fieldParentPtr("handler", handler);
 
-            try self.pool_mtx.lock(io);
-            self.active_connections.remove(&pool_node.*.node);
-            self.pool_mtx.unlock(io);
-
             pool_node.future.cancel(io);
 
-            self.pool_mtx.lockUncancelable(io);
+            try self.pool_mtx.lock(io);
+            defer self.pool_mtx.unlock(io);
+
+            self.active_connections.remove(&pool_node.*.node);
             self.pool.destroy(pool_node);
-            self.pool_mtx.unlock(io);
         }
 
         fn disposeConnectionHandlerNoLock(self: *ConnectionsPool, io: std.Io, handler: *ConnectionHandler) void {
             var pool_node: *PoolNode = @fieldParentPtr("handler", handler);
 
-            self.active_connections.remove(&pool_node.*.node);
             pool_node.future.cancel(io);
+            self.active_connections.remove(&pool_node.*.node);
             self.pool.destroy(pool_node);
         }
 
