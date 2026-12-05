@@ -109,7 +109,7 @@ pub const IotServer = struct {
             self.pool.destroy(node);
         }
 
-        // No addPendingConnection allowed after deinit was called
+        // No access to this struct allowed after deinit was called
         pub fn deinit(self: *ConnectionsPool) void {
             _ = self;
             // TODO: 
