@@ -29,6 +29,9 @@ pub fn build(b: *std.Build) void {
             },
         },
     });
+    iot_server.addAnonymousImport("root_certificate.der", .{
+        .root_source_file = b.path("resources/cert.der"),
+    });
 
     const exe = b.addExecutable(.{
         .name = "iot_server",

@@ -17,4 +17,4 @@ openssl req \
         -subj "/C=RU/ST=Novosibirsk Oblast/L=Novosibirsk/O=MySupaDupaIoTCompany Ltd." \
         -out "$KEYS_DIR/$CERT_FILENAME"
 
-openssl pkey -in "$KEYS_DIR/$KEY_FILENAME" -outform DER -out "$SERVER_CERT_OUTPUT"
+openssl x509 -in "$KEYS_DIR/$CERT_FILENAME" -outform DER -out "$SERVER_CERT_OUTPUT"
