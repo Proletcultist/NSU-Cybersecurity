@@ -38,7 +38,7 @@ pub const IotServer = struct {
         pub fn run(self: *ConnectionHandler, io: std.Io) void {
             // TODO: Implement
             _ = self.target_msg_queue.putOne(io, Msg{ .new_connection = self }) catch |err| switch (err) {
-                std.Io.QueueClosedError.Closed => unreachable, // ConnectionPool must cancell all connections first
+                std.Io.QueueClosedError.Closed => unreachable, // ConnectionPool must cancel all connections before server will close queue
                 std.Io.Cancelable.Canceled => return,
             };
         }
@@ -174,7 +174,7 @@ pub const IotServer = struct {
 
     fn send_stop(io: std.Io, queue: *std.Io.Queue(Msg)) void {
         queue.putOne(io, Msg{ .stop = {} }) catch |err| switch (err) {
-            std.Io.QueueClosedError.Closed => unreachable, // ConnectionPool must cancel all connections first
+            std.Io.QueueClosedError.Closed => unreachable, // Server must cancel all connections before closing queue
             std.Io.Cancelable.Canceled => return,
         };
     }
