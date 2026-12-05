@@ -35,4 +35,15 @@ pub fn connect(io: std.Io, allocator: std.mem.Allocator) !void {
         .alpn_protocols = &.{ PROTOCOL_VERSION_NAME },
     });
     defer conn.deinit();
+
+    var read_buffer: [16 * 1024]u8 = undefined;
+    var write_buffer: [16 * 1024]u8 = undefined;
+    var reader = conn.reader(&read_buffer);
+    var writer = conn.writer(&write_buffer);
+
+    while (try reader.interface.takeDelimiter('\n')) |line| {
+        try writer.interface.print("echo: {s}\n", .{line});
+        try writer.interface.flush();
+    }
+    try writer.close();
 }

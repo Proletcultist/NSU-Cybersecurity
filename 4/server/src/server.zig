@@ -8,6 +8,7 @@ pub const IotServer = struct {
     trust: *ztls.crypto.x509.TrustStore,
 
     const PROTOCOL_VERSION_NAME = "noname/1.0";
+    const EXPECTED_DEVICE_DOMAIN = "device.mysupadupaiotcompany.com";
 
     pub const ConnectionError = struct {
         handler: *ConnectionHandler,
@@ -65,6 +66,7 @@ pub const IotServer = struct {
                 .auth = self.auth,
                 .client_auth = .{
                     .root_ca = self.trust,
+                    .host = EXPECTED_DEVICE_DOMAIN,
                     .auth_type = .require,
                 },
                 .alpn_protocols = &.{ PROTOCOL_VERSION_NAME },

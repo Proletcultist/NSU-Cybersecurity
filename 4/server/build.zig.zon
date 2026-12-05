@@ -37,8 +37,8 @@
             .hash = "zio-0.20.1-xHbVVI0wLwDgE2dXWDCWH0UfCQYEhnBYHs1Td12oAGeR",
         },
         .ztls = .{
-            .url = "git+https://github.com/lalinsky/ztls?ref=v0.3.0#4acfdd9f4669d81bce21a6928ce47049fbab15d0",
-            .hash = "ztls-0.3.0-kXOuzj8SDAB7mQ_mZkFaaacBRjQeumq5V_ijzOmmEaF_",
+            .url = "git+https://github.com/Proletcultist/ztls.git#27d576fa8622241f4d38cd9499d0c05e980b6f74",
+            .hash = "ztls-0.3.0-kXOuzmkSDAAecpIYyv18UKPw3PuU4rMzQi3L7jS_WO5i",
         },
     },
     .paths = .{
