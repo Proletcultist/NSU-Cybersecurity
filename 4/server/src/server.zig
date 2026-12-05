@@ -1,6 +1,7 @@
 const std = @import("std");
 const ztls = @import("ztls");
 const signal = @import("signal.zig");
+const san_parse = @import("san_parse.zig");
 
 pub const IotServer = struct {
     addr: std.Io.net.IpAddress,
@@ -10,9 +11,14 @@ pub const IotServer = struct {
     const PROTOCOL_VERSION_NAME = "noname/1.0";
     const EXPECTED_DEVICE_DOMAIN = "device.mysupadupaiotcompany.com";
 
-    pub const ConnectionError = struct {
+    const ConnectionError = struct {
         handler: *ConnectionHandler,
         connection_error: anyerror,
+    };
+
+    const ConnectionVerified = struct {
+        handler: *ConnectionHandler,
+        id: u32,
     };
 
     pub const Msg = union(enum) {
@@ -21,7 +27,7 @@ pub const IotServer = struct {
 
         // From DeviceConnectionHandler
         new_connection: *ConnectionHandler,
-        // connection_verified:
+        connection_verified: ConnectionVerified,
         connection_error: ConnectionError,
         measurement: ConnectionHandler.Measurement,
     };
@@ -38,28 +44,56 @@ pub const IotServer = struct {
             value: f64,
         };
 
-        pub const Error = error {
-            Aboba,
-        };
-
-        fn send_msg(self: *ConnectionHandler, io: std.Io, msg: Msg) std.Io.Cancelable!void {
+        fn sendMsgToServer(self: *ConnectionHandler, io: std.Io, msg: Msg) std.Io.Cancelable!void {
             self.target_msg_queue.putOne(io, msg) catch |err| switch (err) {
                 error.Closed => unreachable, // ConnectionPool must cancel all connections before server will close queue
                 error.Canceled => |cancelation| return cancelation,
             };
         }
 
-        fn run_impl(self: *ConnectionHandler, io: std.Io, alloc: std.mem.Allocator) anyerror!void {
+        fn getDeviceId(conn: *ztls.Connection) !u32 {
+            if (conn.peer_certificates.len == 0) {
+                // Since we require a certificate from client, 
+                // there must be at lest their certificate
+                unreachable;
+            }
+            const peer_cert_raw = conn.peer_certificates[0];
+            const cert: std.crypto.Certificate = .{ .buffer = peer_cert_raw, .index = 0 };
+            const parsed = try cert.parse();
+
+            const san_bytes = parsed.subjectAltName();
+            var iter: san_parse.SanIterator = try .init(san_bytes);
+
+            while (try iter.next()) |san| {
+                switch (san) {
+                    .uri => |uri| {
+                        const prefix = "iot://device/";
+
+                        if (!std.mem.startsWith(u8, uri, prefix)) {
+                            return error.InvalidDeviceURI;
+                        }
+
+                        return std.fmt.parseInt(u32, uri[prefix.len..], 10) catch return error.MalformedId;
+                    },
+                    else => continue,
+                }
+            }
+
+            return error.NoDeviceURI;
+        }
+
+        fn run_impl(self: *ConnectionHandler, io: std.Io, alloc: std.mem.Allocator) !void {
             // TODO: Implement
             defer self.stream.close(io);
 
-            try self.send_msg(io, Msg{ .new_connection = self });
+            try self.sendMsgToServer(io, Msg{ .new_connection = self });
 
             var input_buffer: [ztls.input_buffer_len]u8 = undefined;
             var output_buffer: [ztls.output_buffer_len]u8 = undefined;
             var input = self.stream.reader(io, &input_buffer);
             var output = self.stream.writer(io, &output_buffer);
 
+            // TODO: Add timeout
             var conn = ztls.server(&input.interface, &output.interface, .{
                 .io = io,
                 .gpa = alloc,
@@ -70,8 +104,16 @@ pub const IotServer = struct {
                     .auth_type = .require,
                 },
                 .alpn_protocols = &.{ PROTOCOL_VERSION_NAME },
+                .keep_peer_certificates = true,
             }) catch |err| return err;
             defer conn.deinit();
+
+            const id = try getDeviceId(&conn);
+
+            try self.sendMsgToServer(io, Msg{ .connection_verified = .{
+                .handler = self,
+                .id = id,
+            }});
 
             // TODO: Create two coroutines for reading and writing
             // Since both of them can return only on error or cancellation
@@ -85,7 +127,7 @@ pub const IotServer = struct {
             self.run_impl(io, alloc) catch |err| switch (err) {
                 error.Canceled => return,
                 else => |connection_err| {
-                    self.send_msg(io, Msg {
+                    self.sendMsgToServer(io, Msg {
                         .connection_error = .{
                             .handler = self,
                             .connection_error = connection_err,
@@ -293,6 +335,9 @@ pub const IotServer = struct {
                 .connection_error => |err| {
                     std.debug.print("{any}\n", .{err.connection_error});
                     pool.disposeConnectionHandler(io, err.handler) catch break;
+                },
+                .connection_verified => |ver| {
+                    std.debug.print("Connected {}\n", .{ver.id});
                 },
                 else => std.debug.print("Idk\n", .{}),
             }
