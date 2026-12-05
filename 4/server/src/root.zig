@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const zio = @import("zio");
 const ztls = @import("ztls");
 const server = @import("server.zig");
@@ -27,9 +28,17 @@ pub fn test_ssl(allocator: std.mem.Allocator) !void {
         &trust,
     );
 
-    var connections_buffer: [@sizeOf(IotServer.ConnectionsPoolNode) * 128]u8 = undefined;
-    var connections_alloc: std.heap.FixedBufferAllocator = .init(connections_buffer[0..]);
     var connections_pool: std.heap.MemoryPool(IotServer.ConnectionsPoolNode) = .empty;
+    // Limit connections in release, use debug allocator in debug
+    switch (builtin.mode) {
+        .Debug => { 
+            try iot_server.run(io, allocator, &connections_pool);
+        },
+        .ReleaseFast, .ReleaseSmall, .ReleaseSafe => { 
+            var connections_buffer: [@sizeOf(IotServer.ConnectionsPoolNode) * 128]u8 = undefined;
+            var connections_alloc: std.heap.FixedBufferAllocator = .init(connections_buffer[0..]);
 
-    try iot_server.run(io, connections_alloc.allocator(), &connections_pool);
+            try iot_server.run(io, connections_alloc.allocator(), &connections_pool);
+        },
+    }
 }

@@ -1,5 +1,6 @@
 const std = @import("std");
 const ztls = @import("ztls");
+const signal = @import("signal.zig");
 
 pub const IotServer = struct {
     addr: std.Io.net.IpAddress,
@@ -7,6 +8,9 @@ pub const IotServer = struct {
     trust: *ztls.crypto.x509.TrustStore,
 
     pub const Msg = union(enum) {
+        // From signal handler
+        stop: void,
+
         // From DeviceConnectionListener
         new_connection: *ConnectionHandler,
 
@@ -115,20 +119,15 @@ pub const IotServer = struct {
     };
 
     const ConnectionListener = struct {
-        addr: std.Io.net.IpAddress,
         connections_pool: *ConnectionsPool,
 
-        pub fn init(addr: std.Io.net.IpAddress, connections_pool: *ConnectionsPool) ConnectionListener {
+        pub fn init(connections_pool: *ConnectionsPool) ConnectionListener {
             return ConnectionListener {
-                .addr = addr,
                 .connections_pool = connections_pool,
             };
         }
 
-        pub fn run(self: *ConnectionListener, io: std.Io) !void {
-            var server = try self.addr.listen(io, .{});
-            defer server.deinit(io);
-
+        pub fn run(self: *ConnectionListener, io: std.Io, server: *std.Io.net.Server) void {
             while (true) {
                 _ = try_blk: {
                     const stream = server.accept(io) 
@@ -157,6 +156,13 @@ pub const IotServer = struct {
         };
     }
 
+    fn send_stop(io: std.Io, queue: *std.Io.Queue(Msg)) void {
+        queue.putOne(io, Msg{ .stop = {} }) catch |err| switch (err) {
+            std.Io.QueueClosedError.Closed => unreachable, // ConnectionPool must cancel all connections first
+            std.Io.Cancelable.Canceled => return,
+        };
+    }
+
     pub fn run(
         self: *IotServer, 
         io: std.Io,
@@ -167,6 +173,9 @@ pub const IotServer = struct {
         var queue: std.Io.Queue(Msg) = .init(&queue_buf);
         defer queue.close(io);
 
+        var sig_fut = try io.concurrent(signal.SignalHandler(.INT, send_stop).run, .{io, .{io, &queue}});
+        defer sig_fut.cancel(io);
+
         var pool: ConnectionsPool = .init(connections_alloc, connections_pool, .{
             .auth = self.auth,
             .trust = self.trust,
@@ -174,14 +183,19 @@ pub const IotServer = struct {
         });
         defer pool.deinit();
 
-        var connections_listener: ConnectionListener = .init(self.addr, &pool);
-        var listener_fut = try io.concurrent(ConnectionListener.run, .{&connections_listener, io});
-        defer listener_fut.cancel(io) catch {};
+        var server = try self.addr.listen(io, .{});
+        defer server.deinit(io);
+        var connections_listener: ConnectionListener = .init(&pool);
+        var listener_fut = try io.concurrent(ConnectionListener.run, .{
+            &connections_listener, io, &server
+        });
+        defer listener_fut.cancel(io);
 
         while (true) {
             const msg = try queue.getOne(io);
             switch (msg) {
                 .new_connection => std.debug.print("New connection\n", .{}),
+                .stop => break,
                 else => std.debug.print("Idk\n", .{}),
             }
         }
