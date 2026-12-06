@@ -6,7 +6,8 @@ const san_parse = @import("san_parse.zig");
 pub const IotServer = struct {
     addr: std.Io.net.IpAddress,
     auth: *ztls.CertKeyPair,
-    trust: *ztls.crypto.x509.TrustStore,
+    trust: *ztls.TrustStore,
+    authorized_ids: []const u32,
 
     const PROTOCOL_VERSION_NAME = "noname/1.0";
     const EXPECTED_DEVICE_DOMAIN = "device.mysupadupaiotcompany.com";
@@ -43,6 +44,7 @@ pub const IotServer = struct {
         stream: std.Io.net.Stream,
         auth: *ztls.CertKeyPair,
         trust: *ztls.crypto.x509.TrustStore,
+        authorized_ids: []const u32,
         target_msg_queue: *std.Io.Queue(Msg),
 
         pub const Measurement = struct {
@@ -107,6 +109,9 @@ pub const IotServer = struct {
             defer conn.deinit();
 
             const id = try getDeviceId(&conn);
+            if (std.mem.indexOfScalar(u32, self.authorized_ids, id) == null) {
+                return error.UnauthorizedDeviceID;
+            }
 
             try sendMsg(io, self.target_msg_queue, Msg{ .connection_verified = .{
                 .handler = self,
@@ -159,6 +164,7 @@ pub const IotServer = struct {
             alloc: std.mem.Allocator,
             auth: *ztls.CertKeyPair,
             trust: *ztls.crypto.x509.TrustStore,
+            authorized_ids: []const u32,
             target_msg_queue: *std.Io.Queue(Msg),
         };
 
@@ -188,6 +194,7 @@ pub const IotServer = struct {
                     .stream = stream,
                     .auth = self.handler_options.auth,
                     .trust = self.handler_options.trust,
+                    .authorized_ids = self.handler_options.authorized_ids,
                     .target_msg_queue = self.handler_options.target_msg_queue,
                 };
                 new_node.*.node = .{};
@@ -280,11 +287,13 @@ pub const IotServer = struct {
         addr: std.Io.net.IpAddress,
         auth: *ztls.CertKeyPair,
         trust: *ztls.crypto.x509.TrustStore,
+        authorized_ids: []const u32,
     ) IotServer {
         return IotServer {
             .addr = addr,
             .auth = auth,
             .trust = trust,
+            .authorized_ids = authorized_ids,
         };
     }
 
@@ -299,7 +308,6 @@ pub const IotServer = struct {
         sendMsg(io, queue, Msg{ .stop = {} }) catch {};
     }
 
-    // TODO: Accept slice of u32 - authorized ids
     pub fn run(
         self: *IotServer, 
         io: std.Io,
@@ -318,6 +326,7 @@ pub const IotServer = struct {
             .alloc = gpa,
             .auth = self.auth,
             .trust = self.trust,
+            .authorized_ids = self.authorized_ids,
             .target_msg_queue = &queue, 
         });
         defer pool.deinit(io);
@@ -329,6 +338,8 @@ pub const IotServer = struct {
             &connections_listener, io, &server
         });
         defer listener_fut.cancel(io);
+
+        std.debug.print("Listening for connections\n", .{});
 
         while (true) {
             const msg = try queue.getOne(io);
@@ -343,7 +354,7 @@ pub const IotServer = struct {
                     std.debug.print("Connected {}\n", .{ver.id});
                 },
                 .listener_error => |err| {
-                    std.debug.print("Fatal listener error: {s}", .{@errorName(err)});
+                    std.debug.print("Fatal listener error: {s}\n", .{@errorName(err)});
                     break;
                 },
                 else => std.debug.print("Idk\n", .{}),
