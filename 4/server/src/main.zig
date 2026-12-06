@@ -65,6 +65,8 @@ fn readAuthorizedIDs(
 }
 
 pub fn main(init: std.process.Init) !void {
+    const arena = init.arena.allocator();
+    const args = try init.minimal.args.toSlice(arena);
     const allocator = init.gpa;
 
     const rt = try zio.Runtime.init(allocator, .{});
@@ -94,6 +96,13 @@ pub fn main(init: std.process.Init) !void {
     var stdin_buffer: [1024]u8 = undefined;
     var stdin_reader = stdin_file.reader(io, &stdin_buffer);
     const stdin = &stdin_reader.interface;
+
+    if (args.len != 2) {
+        try stderr.print("Wrong amount of arguments, expected: 1, found: {}\n", .{args.len - 1});
+        return error.WrongAmountOfArguments;
+    }
+
+    const addr = try std.Io.net.IpAddress.parse(args[1], 13370);
 
     const ROOT_CERTIFICATE = ztls.crypto.x509.Certificate.parseDer(ROOT_CERTIFICATE_DER) catch |err| {
         try stderr.print("Failed to parse root certificate\n", .{});
@@ -130,7 +139,7 @@ pub fn main(init: std.process.Init) !void {
     defer allocator.free(authorized_ids);
 
     var iot_server: IotServer = .init(
-        try std.Io.net.IpAddress.parse("127.0.0.1", 13370),
+        addr,
         &pair,
         &trust,
         authorized_ids,
