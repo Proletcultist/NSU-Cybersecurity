@@ -43,7 +43,7 @@ pub const IotServer = struct {
     const ConnectionHandler = struct {
         stream: std.Io.net.Stream,
         auth: *ztls.CertKeyPair,
-        trust: *ztls.crypto.x509.TrustStore,
+        trust: *ztls.TrustStore,
         authorized_ids: []const u32,
         target_msg_queue: *std.Io.Queue(Msg),
 
@@ -84,10 +84,6 @@ pub const IotServer = struct {
 
         fn run_impl(self: *ConnectionHandler, io: std.Io, alloc: std.mem.Allocator) !void {
             // TODO: Implement
-            defer self.stream.close(io);
-
-            try sendMsg(io, self.target_msg_queue, Msg{ .new_connection = self });
-
             var input_buffer: [ztls.input_buffer_len]u8 = undefined;
             var output_buffer: [ztls.output_buffer_len]u8 = undefined;
             var input = self.stream.reader(io, &input_buffer);
@@ -156,14 +152,13 @@ pub const IotServer = struct {
 
         pub const PoolNode = struct {
             handler: ConnectionHandler,
-            future: std.Io.Future(void),
+            future: ?std.Io.Future(void) = null,
             node: std.DoublyLinkedList.Node = .{},
         };
 
         pub const HandlerOptions = struct {
-            alloc: std.mem.Allocator,
             auth: *ztls.CertKeyPair,
-            trust: *ztls.crypto.x509.TrustStore,
+            trust: *ztls.TrustStore,
             authorized_ids: []const u32,
             target_msg_queue: *std.Io.Queue(Msg),
         };
@@ -185,42 +180,33 @@ pub const IotServer = struct {
         // Pass ownership over stream to newly allocated connection handler
         // And notify target_msg_queue about new pending connection
         pub fn allocateConnectionHandler(self: *ConnectionsPool, io: std.Io, stream: std.Io.net.Stream) PoolError!*ConnectionHandler {
-            const new_node = pool_blk: {
-                try self.pool_mtx.lock(io);
-                defer self.pool_mtx.unlock(io);
+            try self.pool_mtx.lock(io);
+            defer self.pool_mtx.unlock(io);
 
-                const new_node = try self.pool.create(self.alloc);
-                new_node.*.handler = .{
+            const new_node = try self.pool.create(self.alloc);
+            new_node.* = .{
+                .handler = .{
                     .stream = stream,
                     .auth = self.handler_options.auth,
                     .trust = self.handler_options.trust,
                     .authorized_ids = self.handler_options.authorized_ids,
                     .target_msg_queue = self.handler_options.target_msg_queue,
-                };
-                new_node.*.node = .{};
-
-                self.active_connections.prepend(&new_node.*.node);
-                break :pool_blk new_node;
+                },
             };
-            errdefer {
-                self.pool_mtx.lockUncancelable(io);
-                defer self.pool_mtx.unlock(io);
 
-                self.active_connections.remove(&new_node.*.node);
-                self.pool.destroy(new_node);
-            }
+            self.active_connections.prepend(&new_node.*.node);
 
-            new_node.*.future = try io.concurrent(ConnectionHandler.run, .{
-                &new_node.*.handler, io, self.handler_options.alloc
-            });
             return &new_node.*.handler;
         }
 
         pub fn disposeConnectionHandler(self: *ConnectionsPool, io: std.Io, handler: *ConnectionHandler) std.Io.Cancelable!void {
-            var pool_node: *PoolNode = @fieldParentPtr("handler", handler);
+            const pool_node: *PoolNode = @fieldParentPtr("handler", handler);
 
-            pool_node.future.cancel(io);
+            if (pool_node.future) |*future| {
+                future.cancel(io);
+            }
 
+            handler.stream.close(io);
             try self.pool_mtx.lock(io);
             defer self.pool_mtx.unlock(io);
 
@@ -229,9 +215,13 @@ pub const IotServer = struct {
         }
 
         fn disposeConnectionHandlerNoLock(self: *ConnectionsPool, io: std.Io, handler: *ConnectionHandler) void {
-            var pool_node: *PoolNode = @fieldParentPtr("handler", handler);
+            const pool_node: *PoolNode = @fieldParentPtr("handler", handler);
 
-            pool_node.future.cancel(io);
+            if (pool_node.future) |*future| {
+                future.cancel(io);
+            }
+
+            handler.stream.close(io);
             self.active_connections.remove(&pool_node.*.node);
             self.pool.destroy(pool_node);
         }
@@ -272,13 +262,14 @@ pub const IotServer = struct {
                     error.SocketNotListening => unreachable,
                     else => continue,
                 };
-                _ = self.connections_pool.allocateConnectionHandler(io, stream) catch |err| {
+                const new_connection = self.connections_pool.allocateConnectionHandler(io, stream) catch |err| {
                     stream.close(io);
                     switch (err) {
                         error.Canceled => break,
                         else => continue,
                     }
                 };
+                sendMsg(io, self.target_msg_queue, Msg{ .new_connection = new_connection }) catch break;
             }
         }
     };
@@ -286,7 +277,7 @@ pub const IotServer = struct {
     pub fn init(
         addr: std.Io.net.IpAddress,
         auth: *ztls.CertKeyPair,
-        trust: *ztls.crypto.x509.TrustStore,
+        trust: *ztls.TrustStore,
         authorized_ids: []const u32,
     ) IotServer {
         return IotServer {
@@ -329,7 +320,6 @@ pub const IotServer = struct {
         defer sig_fut.cancel(io);
 
         var pool: ConnectionsPool = .init(connections_alloc, connections_pool, .{
-            .alloc = gpa,
             .auth = self.auth,
             .trust = self.trust,
             .authorized_ids = self.authorized_ids,
@@ -356,9 +346,15 @@ pub const IotServer = struct {
                     try log_writer.flush();
                     break;
                 },
-                .new_connection => |conn| {
-                    try log_writer.print("New connection {f}\n", .{conn.stream.socket.address});
+                .new_connection => |handler| {
+                    try log_writer.print("New connection {f}\n", .{handler.stream.socket.address});
                     try log_writer.flush();
+
+                    const pool_node: *ConnectionsPoolNode = @fieldParentPtr("handler", handler);
+
+                    pool_node.*.future = try io.concurrent(ConnectionHandler.run, .{
+                        handler, io, gpa,
+                    });
                 },
                 .connection_error => |err| {
                     try log_writer.print("{s}\n", .{@errorName(err.connection_error)});
