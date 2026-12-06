@@ -6,6 +6,8 @@ DEVICE_KEYS_DIR=device_keys
 DEVICE_CERT_FILENAME=chain.pem
 DEVICE_KEY_FILENAME=key.pem
 
+REAL_DEVICE_OUTPUT_FILE=client/app/src/main/res/raw/device.p12
+
 ID=$1
 
 mkdir "$DEVICE_KEYS_DIR"
@@ -22,3 +24,5 @@ openssl req \
         -subj "/CN=device.mysupadupaiotcompany.com/" \
         -addext "subjectAltName=DNS:device.mysupadupaiotcompany.com,URI:iot://device/$ID" \
         -out "$DEVICE_KEYS_DIR/$DEVICE_CERT_FILENAME"
+
+openssl pkcs12 -export -in "$DEVICE_KEYS_DIR/$DEVICE_CERT_FILENAME" -inkey "$DEVICE_KEYS_DIR/$DEVICE_KEY_FILENAME" -out "$REAL_DEVICE_OUTPUT_FILE" -name device -passout pass:changeit
