@@ -13,16 +13,14 @@ pub const IotServer = struct {
     const PROTOCOL_VERSION_NAME = "noname/1.0";
     const EXPECTED_DEVICE_DOMAIN = "device.mysupadupaiotcompany.com";
 
-    const ProtocolMessage = protocol.Message;
-
     const ConnectionError = struct {
         handler: *ConnectionHandler,
         connection_error: anyerror,
     };
 
-    const ConnectionVerified = struct {
+    const DeviceMeasurement = struct {
         handler: *ConnectionHandler,
-        id: u32,
+        measurement: protocol.Measurement,
     };
 
     pub const Msg = union(enum) {
@@ -37,9 +35,9 @@ pub const IotServer = struct {
 
         // From DeviceConnectionHandler
         new_connection: *ConnectionHandler,
-        connection_verified: ConnectionVerified,
+        connection_verified: *ConnectionHandler,
         connection_error: ConnectionError,
-        measurement: protocol.Measurement,
+        measurement: DeviceMeasurement,
 
         // From ConnectionListener
         listener_error: anyerror,
@@ -54,9 +52,105 @@ pub const IotServer = struct {
         authorized_ids: []const u32,
         target_msg_queue: *std.Io.Queue(Msg),
 
+        id: ?u32 = null,
         ready: std.atomic.Value(bool) = .init(false),
-        connection_msg_queue_buffer: [64]ProtocolMessage = undefined,
-        connection_msg_queue: std.Io.Queue(ProtocolMessage),
+        connection_msg_queue_buffer: [64]protocol.Command = undefined,
+        connection_msg_queue: std.Io.Queue(protocol.Command),
+        ack_sync: PendingAck = .{},
+
+        const COMMAND_ACK_TIMEOUT: std.Io.Timeout = .{
+            .duration = .{
+                .raw = .fromSeconds(1),
+                .clock = .real,
+            },
+        };
+
+        const PendingAck = struct {
+            mtx: std.Io.Mutex = .init,
+            cond: std.Io.Condition = .init,
+            expected_command: ?protocol.Command = null,
+        };
+
+        const WorkerResult = union(enum) {
+            reader: anyerror,
+            writer: anyerror,
+        };
+
+        fn writeLoop(
+            self: *ConnectionHandler,
+            io: std.Io,
+            tls_writer: *ztls.Connection.Writer,
+        ) anyerror!noreturn {
+            const writer = &tls_writer.interface;
+            while (true) {
+                const cmd = try self.connection_msg_queue.getOne(io);
+
+                {
+                    try self.ack_sync.mtx.lock(io);
+                    defer self.ack_sync.mtx.unlock(io);
+
+                    self.ack_sync.expected_command = cmd;
+                }
+
+                const msg = protocol.Message {
+                    .command = cmd,
+                };
+
+                try msg.write(writer);
+                try writer.flush();
+
+                try self.ack_sync.mtx.lock(io);
+                defer self.ack_sync.mtx.unlock(io);
+
+                while (self.ack_sync.expected_command != null) {
+                    self.ack_sync.cond.waitTimeout(io, &self.ack_sync.mtx, COMMAND_ACK_TIMEOUT) catch |err| switch (err) {
+                        error.Timeout => return error.CommandAckTimeout,
+                        error.Canceled => return error.Canceled,
+                    };
+                }
+            }
+        }
+
+        fn readLoop(
+            self: *ConnectionHandler,
+            io: std.Io,
+            tls_reader: *ztls.Connection.Reader,
+        ) anyerror!noreturn {
+            const reader = &tls_reader.interface;
+            while (true) {
+                const msg = protocol.Message.read(reader) catch |err| switch (err) {
+                    error.EndOfStream => return error.ConnectionClosed,
+                    error.MalformedMessage => return error.MalformedMessage,
+                    error.ReadFailed => return tls_reader.err.?,
+                };
+
+                switch (msg) {
+                    .measurement => |m| {
+                        try sendMsg(io, self.target_msg_queue, Msg{
+                            .measurement = .{
+                                .handler = self,
+                                .measurement = m,
+                            }
+                        });
+                    },
+                    .command_ack => |ack| {
+                        try self.ack_sync.mtx.lock(io);
+                        defer self.ack_sync.mtx.unlock(io);
+
+                        const expected = self.ack_sync.expected_command orelse
+                            return error.UnexpectedCommandAck;
+
+                        if (!std.meta.eql(ack.command, expected)) {
+                            return error.MismatchedCommandAck;
+                        }
+
+                        self.ack_sync.expected_command = null;
+                        self.ack_sync.cond.signal(io);
+                    },
+                    .command => return error.UnexpectedCommandFromDevice,
+                }
+            }
+        }
 
         fn getDeviceId(conn: *ztls.Connection) !u32 {
             if (conn.peer_certificates.len == 0) {
@@ -89,8 +183,20 @@ pub const IotServer = struct {
             return error.NoValidDeviceURI;
         }
 
-        fn run_impl(self: *ConnectionHandler, io: std.Io, alloc: std.mem.Allocator) !void {
-            // TODO: Implement
+        fn readLoopWrapper(self: *ConnectionHandler, io: std.Io, tls_reader: *ztls.Connection.Reader) anyerror {
+            readLoop(self, io, tls_reader) catch |err| return err;
+        }
+
+        fn writeLoopWrapper(self: *ConnectionHandler, io: std.Io, tls_writer: *ztls.Connection.Writer) anyerror {
+            writeLoop(self, io, tls_writer) catch |err| return err;
+        }
+
+        // The run_impl must end only because of:
+        // - Cancelation from IotServer
+        // - Error during client handling
+        fn run_impl(self: *ConnectionHandler, io: std.Io, alloc: std.mem.Allocator) !noreturn {
+            defer self.connection_msg_queue.close(io); 
+
             var input_buffer: [ztls.input_buffer_len]u8 = undefined;
             var output_buffer: [ztls.output_buffer_len]u8 = undefined;
             var input = self.stream.reader(io, &input_buffer);
@@ -111,27 +217,37 @@ pub const IotServer = struct {
             }) catch |err| return err;
             defer conn.deinit();
 
-            const id = try getDeviceId(&conn);
-            if (std.mem.indexOfScalar(u32, self.authorized_ids, id) == null) {
+            var read_buffer: [16 * 1024]u8 = undefined;
+            var write_buffer: [16 * 1024]u8 = undefined;
+            var reader = conn.reader(&read_buffer);
+            var writer = conn.writer(&write_buffer);
+
+            self.id = try getDeviceId(&conn);
+            if (std.mem.indexOfScalar(u32, self.authorized_ids, self.id.?) == null) {
                 return error.UnauthorizedDeviceID;
             }
 
-            try sendMsg(io, self.target_msg_queue, Msg{ .connection_verified = .{
-                .handler = self,
-                .id = id,
-            }});
+            try sendMsg(io, self.target_msg_queue, Msg{ .connection_verified =  self });
 
-            // TODO: Create two coroutines for reading and writing
-            // Since both of them can return only on error or cancellation
-            // wait for either one of them to return, cancel another and return
-            while (true) {
-                try io.sleep(.fromSeconds(60), .awake);
-            }
+            self.ready.store(true, .release);
+
+            var select_buf: [2]WorkerResult = undefined;
+            var sel: std.Io.Select(WorkerResult) = .init(io, &select_buf);
+            defer sel.cancelDiscard();
+
+            try sel.concurrent(.reader, readLoopWrapper, .{ self, io, &reader });
+            try sel.concurrent(.writer, writeLoopWrapper, .{ self, io, &writer });
+
+            const first = try sel.await();
+            return switch (first) {
+                .reader => |err| err,
+                .writer => |err| err,
+            };
         }
 
         pub fn run(self: *ConnectionHandler, io: std.Io, alloc: std.mem.Allocator) void {
             self.run_impl(io, alloc) catch |err| switch (err) {
-                error.Canceled => return,
+                error.Canceled, error.Closed => return,
                 else => |connection_err| {
                     sendMsg(io, self.target_msg_queue, Msg {
                         .connection_error = .{
@@ -142,11 +258,6 @@ pub const IotServer = struct {
                     return;
                 },
             };
-
-            // The run_impl must end only because of:
-            // - Cancelation from IotServer
-            // - Error during client handling
-            unreachable;
         }
     };
 
@@ -372,18 +483,15 @@ pub const IotServer = struct {
         };
     }
 
-    fn sendMsg(io: std.Io, queue: *std.Io.Queue(Msg), msg: Msg) std.Io.Cancelable!void {
-        queue.putOne(io, msg) catch |err| switch (err) {
-            error.Closed => unreachable, // Server must cancel all coroutimes that send messages before closing queue
-            error.Canceled => return error.Canceled,
-        };
+    fn sendMsg(io: std.Io, queue: *std.Io.Queue(Msg), msg: Msg) (std.Io.Cancelable || std.Io.QueueClosedError)!void {
+        try queue.putOne(io, msg);
     }
 
     fn sigintHandler(io: std.Io, queue: *std.Io.Queue(Msg)) void {
         sendMsg(io, queue, Msg{ .stop = {} }) catch {};
     }
 
-    fn broadcastMessageToDevices(io: std.Io, connections_pool: *ConnectionsPool, msg: ProtocolMessage) std.Io.Cancelable!void {
+    fn broadcastCommandToDevices(io: std.Io, connections_pool: *ConnectionsPool, cmd: protocol.Command) std.Io.Cancelable!void {
         var targets = get_targets_blk: {
             try connections_pool.pool_mtx.lock(io);
             defer connections_pool.pool_mtx.unlock(io);
@@ -403,8 +511,8 @@ pub const IotServer = struct {
         var current = targets.first;
         while (current) |node| : (current = node.next) {
             const pool_node: *ConnectionsPoolNode = @fieldParentPtr("node", node);
-            if (pool_node.handler.ready.load(.unordered)) {
-                pool_node.handler.connection_msg_queue.putOne(io, msg) catch |err| switch (err) {
+            if (pool_node.handler.ready.load(.acquire)) {
+                pool_node.handler.connection_msg_queue.putOne(io, cmd) catch |err| switch (err) {
                     error.Closed => continue,
                     error.Canceled => return error.Canceled,
                 };
@@ -423,7 +531,6 @@ pub const IotServer = struct {
     ) !void {
         var queue_buf: [64]Msg = undefined;
         var queue: std.Io.Queue(Msg) = .init(&queue_buf);
-        defer queue.close(io);
 
         var sig_fut = try io.concurrent(signal.SignalHandler(.INT, sigintHandler).run, .{io, .{io, &queue}});
         defer sig_fut.cancel(io);
@@ -450,6 +557,8 @@ pub const IotServer = struct {
         });
         defer listener_fut.cancel(io);
 
+        defer queue.close(io);
+
         try log_writer.print("Listening for connections\n", .{});
         try log_writer.flush();
 
@@ -462,26 +571,34 @@ pub const IotServer = struct {
                     break;
                 },
                 .new_connection => |handler| {
-                    try log_writer.print("New connection {f}\n", .{handler.stream.socket.address});
+                    try log_writer.print("[{f} id {?}] New connection\n", .{
+                        handler.stream.socket.address,
+                        handler.id,
+                    });
                     try log_writer.flush();
                     try pool.runConnectionHandler(io, gpa, handler);
                 },
                 .connection_error => |err| {
-                    try log_writer.print("{s}\n", .{@errorName(err.connection_error)});
+                    try log_writer.print("[{f} id {?}]: Connection error {s}\n", .{
+                        err.handler.stream.socket.address,
+                        err.handler.id,
+                        @errorName(err.connection_error),
+                    });
                     try log_writer.flush();
                     pool.disposeConnectionHandler(io, err.handler) catch break;
                 },
-                .connection_verified => |ver| {
-                    try log_writer.print("Connected {}\n", .{ver.id});
+                .connection_verified => |handler| {
+                    try log_writer.print("[{f} id {?}] Connection verified\n", .{
+                        handler.stream.socket.address,
+                        handler.id,
+                    });
                     try log_writer.flush();
                 },
                 .turn_on_eco => {
                     try log_writer.print("Switching devices to eco mode...\n", .{});
                     try log_writer.flush();
-                    broadcastMessageToDevices(io, &pool, ProtocolMessage{ 
-                        .command = .{
-                            .switch_to_eco = {},
-                        },
+                    broadcastCommandToDevices(io, &pool, protocol.Command { 
+                        .switch_to_eco = {},
                     }) catch break;
                     try log_writer.print("Successful\n", .{});
                     try log_writer.flush();
@@ -489,10 +606,8 @@ pub const IotServer = struct {
                 .turn_on_normal => {
                     try log_writer.print("Switching devices to normal mode...\n", .{});
                     try log_writer.flush();
-                    broadcastMessageToDevices(io, &pool, ProtocolMessage{ 
-                        .command = .{
-                            .switch_to_normal = {},
-                        },
+                    broadcastCommandToDevices(io, &pool, protocol.Command {
+                        .switch_to_normal = {},
                     }) catch break;
                     try log_writer.print("Successful\n", .{});
                     try log_writer.flush();
@@ -500,10 +615,8 @@ pub const IotServer = struct {
                 .change_delay => |delay| {
                     try log_writer.print("Changing delay to {}...\n", .{delay});
                     try log_writer.flush();
-                    broadcastMessageToDevices(io, &pool, ProtocolMessage{ 
-                        .command = .{
-                            .set_measurement_delay = delay,
-                        },
+                    broadcastCommandToDevices(io, &pool, protocol.Command { 
+                        .set_measurement_delay = delay,
                     }) catch break;
                     try log_writer.print("Successful\n", .{});
                     try log_writer.flush();
@@ -518,8 +631,13 @@ pub const IotServer = struct {
                     try log_writer.flush();
                     break;
                 },
-                else => {
-                    try log_writer.print("Idk\n", .{});
+                .measurement => |measurement| {
+                    try log_writer.print("[{f} id {?}] Measurement {?s}: {}\n", .{
+                        measurement.handler.stream.socket.address,
+                        measurement.handler.id,
+                        std.enums.tagName(protocol.SensorType, measurement.measurement.sensor_type),
+                        measurement.measurement.value,
+                    });
                     try log_writer.flush();
                 },
             }
