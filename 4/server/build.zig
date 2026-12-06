@@ -4,11 +4,6 @@ pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
 
-    const zio = b.dependency("zio", .{
-        .target = target,
-        .optimize = optimize,
-    });
-
     const ztls = b.dependency("ztls", .{ 
             .target = target,
             .optimize = optimize,
@@ -20,17 +15,15 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .imports = &.{
             .{
-                .name = "zio",
-                .module = zio.module("zio"),
-            },
-            .{
                 .name = "ztls",
                 .module = ztls.module("ztls"),
             },
         },
     });
-    iot_server.addAnonymousImport("root_certificate.der", .{
-        .root_source_file = b.path("resources/cert.der"),
+
+    const zio = b.dependency("zio", .{
+        .target = target,
+        .optimize = optimize,
     });
 
     const exe = b.addExecutable(.{
@@ -40,12 +33,19 @@ pub fn build(b: *std.Build) void {
             .target = target,
             .optimize = optimize,
             .imports = &.{
+                .{
+                    .name = "zio",
+                    .module = zio.module("zio"),
+                },
                 .{ 
                     .name = "iot_server", 
                     .module = iot_server, 
                 },
             },
         }),
+    });
+    exe.root_module.addAnonymousImport("root_certificate.der", .{
+        .root_source_file = b.path("resources/cert.der"),
     });
 
     b.installArtifact(exe);

@@ -1,130 +1,364 @@
 const std = @import("std");
-const builtin = @import("builtin");
-const zio = @import("zio");
-const ztls = @import("ztls");
-const server = @import("server.zig");
+pub const ztls = @import("ztls");
+const signal = @import("signal.zig");
+const san_parse = @import("san_parse.zig");
 
-const IotServer = server.IotServer;
+pub const IotServer = struct {
+    addr: std.Io.net.IpAddress,
+    auth: *ztls.CertKeyPair,
+    trust: *ztls.TrustStore,
+    authorized_ids: []const u32,
 
-const ROOT_CERTIFICATE_DER: []const u8 = @embedFile("root_certificate.der");
-const MAX_AUTHRIZED_IDS_AMOUNT: usize = 1024;
+    const PROTOCOL_VERSION_NAME = "noname/1.0";
+    const EXPECTED_DEVICE_DOMAIN = "device.mysupadupaiotcompany.com";
 
-const AuthorizedIDsReadDiagnostic = struct {
-    line: usize = 0,
-};
-
-// Allocates buffer with allocator and reads ids into it
-fn readAuthorizedIDs(
-    io: std.Io,
-    allocator: std.mem.Allocator,
-    file: std.Io.File,
-    maybe_diag: ?*AuthorizedIDsReadDiagnostic,
-) ![]const u32 {
-    var ret: std.ArrayList(u32) = .empty;
-    errdefer ret.deinit(allocator);
-
-    // 16 bytes must be enough for any valud u32 value
-    // without leading zeroes
-    var buffer: [16]u8 = undefined;
-    var reader = file.reader(io, &buffer);
-
-    var line_num: usize = 1;
-    errdefer if (maybe_diag) |diag| {
-        diag.*.line = line_num;
+    const ConnectionError = struct {
+        handler: *ConnectionHandler,
+        connection_error: anyerror,
     };
 
-    while (true) : (line_num += 1) {
-        const maybe_line = reader.interface.takeDelimiter('\n') catch |err| switch (err) {
-            error.StreamTooLong => return error.InvalidID,
-            error.ReadFailed => return error.ReadFailed,
+    const ConnectionVerified = struct {
+        handler: *ConnectionHandler,
+        id: u32,
+    };
+
+    pub const Msg = union(enum) {
+        // From signal handler
+        stop: void,
+
+        // From DeviceConnectionHandler
+        new_connection: *ConnectionHandler,
+        connection_verified: ConnectionVerified,
+        connection_error: ConnectionError,
+        measurement: ConnectionHandler.Measurement,
+
+        // From ConnectionListener
+        listener_error: anyerror,
+    };
+
+    pub const ConnectionsPoolNode = ConnectionsPool.PoolNode;
+
+    // TODO: Create a message queue for connection
+    // TODO: Add "ready" atomic boolean
+    const ConnectionHandler = struct {
+        stream: std.Io.net.Stream,
+        auth: *ztls.CertKeyPair,
+        trust: *ztls.crypto.x509.TrustStore,
+        authorized_ids: []const u32,
+        target_msg_queue: *std.Io.Queue(Msg),
+
+        pub const Measurement = struct {
+            value: f64,
         };
-        if (maybe_line) |raw_line| {
-            const line = std.mem.trimStart(u8, raw_line, " \t");
 
-            if (line.len == 0) {
-                continue;
-            } else if (line[0] < '0' or line[0] > '9') {
-                return error.InvalidID;
-            } else if (line.len > 1 and line[0] == '0') {
-                return error.InvalidID;
-            } else {
-                if (ret.items.len >= MAX_AUTHRIZED_IDS_AMOUNT) {
-                    return error.TooMuchAuthorizedIDs;
-                }
-
-                const id = std.fmt.parseInt(u32, line, 10) catch return error.InvalidID;
-                try ret.append(allocator, id);
+        fn getDeviceId(conn: *ztls.Connection) !u32 {
+            if (conn.peer_certificates.len == 0) {
+                // Since we require a certificate from client, 
+                // there must be at lest their certificate
+                unreachable;
             }
-        } else {
-            break;
+            const peer_cert_raw = conn.peer_certificates[0];
+            const cert: std.crypto.Certificate = .{ .buffer = peer_cert_raw, .index = 0 };
+            const parsed = try cert.parse();
+
+            const san_bytes = parsed.subjectAltName();
+            var iter: san_parse.SanIterator = try .init(san_bytes);
+
+            while (try iter.next()) |san| {
+                switch (san) {
+                    .uri => |uri| {
+                        const prefix = "iot://device/";
+
+                        if (!std.mem.startsWith(u8, uri, prefix)) {
+                            continue;
+                        }
+
+                        return std.fmt.parseInt(u32, uri[prefix.len..], 10) catch continue;
+                    },
+                    else => continue,
+                }
+            }
+
+            return error.NoValidDeviceURI;
+        }
+
+        fn run_impl(self: *ConnectionHandler, io: std.Io, alloc: std.mem.Allocator) !void {
+            // TODO: Implement
+            defer self.stream.close(io);
+
+            try sendMsg(io, self.target_msg_queue, Msg{ .new_connection = self });
+
+            var input_buffer: [ztls.input_buffer_len]u8 = undefined;
+            var output_buffer: [ztls.output_buffer_len]u8 = undefined;
+            var input = self.stream.reader(io, &input_buffer);
+            var output = self.stream.writer(io, &output_buffer);
+
+            // TODO: Add timeout
+            var conn = ztls.server(&input.interface, &output.interface, .{
+                .io = io,
+                .gpa = alloc,
+                .auth = self.auth,
+                .client_auth = .{
+                    .root_ca = self.trust,
+                    .host = EXPECTED_DEVICE_DOMAIN,
+                    .auth_type = .require,
+                },
+                .alpn_protocols = &.{ PROTOCOL_VERSION_NAME },
+                .keep_peer_certificates = true,
+            }) catch |err| return err;
+            defer conn.deinit();
+
+            const id = try getDeviceId(&conn);
+            if (std.mem.indexOfScalar(u32, self.authorized_ids, id) == null) {
+                return error.UnauthorizedDeviceID;
+            }
+
+            try sendMsg(io, self.target_msg_queue, Msg{ .connection_verified = .{
+                .handler = self,
+                .id = id,
+            }});
+
+            // TODO: Create two coroutines for reading and writing
+            // Since both of them can return only on error or cancellation
+            // wait for either one of them to return, cancel another and return
+            while (true) {
+                try io.sleep(.fromSeconds(60), .awake);
+            }
+        }
+
+        pub fn run(self: *ConnectionHandler, io: std.Io, alloc: std.mem.Allocator) void {
+            self.run_impl(io, alloc) catch |err| switch (err) {
+                error.Canceled => return,
+                else => |connection_err| {
+                    sendMsg(io, self.target_msg_queue, Msg {
+                        .connection_error = .{
+                            .handler = self,
+                            .connection_error = connection_err,
+                        },
+                    }) catch return;
+                    return;
+                },
+            };
+
+            // The run_impl must end only because of:
+            // - Cancelation from IotServer
+            // - Error during client handling
+            unreachable;
+        }
+    };
+
+    const ConnectionsPool = struct {
+        alloc: std.mem.Allocator,
+        pool: *std.heap.MemoryPool(PoolNode),
+        handler_options: HandlerOptions,
+        pool_mtx: std.Io.Mutex = .init, // Lock this mutex to work with either pool or active_connections list
+        active_connections: std.DoublyLinkedList = .{},
+
+        pub const PoolNode = struct {
+            handler: ConnectionHandler,
+            future: std.Io.Future(void),
+            node: std.DoublyLinkedList.Node = .{},
+        };
+
+        pub const HandlerOptions = struct {
+            alloc: std.mem.Allocator,
+            auth: *ztls.CertKeyPair,
+            trust: *ztls.crypto.x509.TrustStore,
+            authorized_ids: []const u32,
+            target_msg_queue: *std.Io.Queue(Msg),
+        };
+
+        pub const PoolError = std.mem.Allocator.Error || std.Io.Cancelable || std.Io.ConcurrentError;
+
+        pub fn init(
+            alloc: std.mem.Allocator,
+            pool: *std.heap.MemoryPool(PoolNode),
+            handler_options: HandlerOptions,
+        ) ConnectionsPool {
+            return ConnectionsPool {
+                .alloc = alloc,
+                .pool = pool,
+                .handler_options = handler_options,
+            };
+        }
+
+        // Pass ownership over stream to newly allocated connection handler
+        // And notify target_msg_queue about new pending connection
+        pub fn allocateConnectionHandler(self: *ConnectionsPool, io: std.Io, stream: std.Io.net.Stream) PoolError!*ConnectionHandler {
+            const new_node = pool_blk: {
+                try self.pool_mtx.lock(io);
+                defer self.pool_mtx.unlock(io);
+
+                const new_node = try self.pool.create(self.alloc);
+                new_node.*.handler = .{
+                    .stream = stream,
+                    .auth = self.handler_options.auth,
+                    .trust = self.handler_options.trust,
+                    .authorized_ids = self.handler_options.authorized_ids,
+                    .target_msg_queue = self.handler_options.target_msg_queue,
+                };
+                new_node.*.node = .{};
+
+                self.active_connections.prepend(&new_node.*.node);
+                break :pool_blk new_node;
+            };
+            errdefer {
+                self.pool_mtx.lockUncancelable(io);
+                defer self.pool_mtx.unlock(io);
+
+                self.active_connections.remove(&new_node.*.node);
+                self.pool.destroy(new_node);
+            }
+
+            new_node.*.future = try io.concurrent(ConnectionHandler.run, .{
+                &new_node.*.handler, io, self.handler_options.alloc
+            });
+            return &new_node.*.handler;
+        }
+
+        pub fn disposeConnectionHandler(self: *ConnectionsPool, io: std.Io, handler: *ConnectionHandler) std.Io.Cancelable!void {
+            var pool_node: *PoolNode = @fieldParentPtr("handler", handler);
+
+            pool_node.future.cancel(io);
+
+            try self.pool_mtx.lock(io);
+            defer self.pool_mtx.unlock(io);
+
+            self.active_connections.remove(&pool_node.*.node);
+            self.pool.destroy(pool_node);
+        }
+
+        fn disposeConnectionHandlerNoLock(self: *ConnectionsPool, io: std.Io, handler: *ConnectionHandler) void {
+            var pool_node: *PoolNode = @fieldParentPtr("handler", handler);
+
+            pool_node.future.cancel(io);
+            self.active_connections.remove(&pool_node.*.node);
+            self.pool.destroy(pool_node);
+        }
+
+        // No access to this struct allowed after deinit was called
+        pub fn deinit(self: *ConnectionsPool, io: std.Io) void {
+            var current = self.active_connections.first;
+            while (current) |node| {
+                const next = node.next;
+
+                const pool_node: *PoolNode = @fieldParentPtr("node", node);
+                self.disposeConnectionHandlerNoLock(io, &pool_node.*.handler);
+
+                current = next;
+            }
+        }
+    };
+
+    const ConnectionListener = struct {
+        connections_pool: *ConnectionsPool,
+        target_msg_queue: *std.Io.Queue(Msg),
+
+        pub fn init(connections_pool: *ConnectionsPool, target_msg_queue: *std.Io.Queue(Msg)) ConnectionListener {
+            return ConnectionListener {
+                .connections_pool = connections_pool,
+                .target_msg_queue = target_msg_queue,
+            };
+        }
+
+        pub fn run(self: *ConnectionListener, io: std.Io, server: *std.Io.net.Server) void {
+            while (true) {
+                const stream = server.accept(io) catch |err| switch (err) {
+                    error.Canceled => break,
+                    error.NetworkDown, error.Unexpected => |fatal_err| {
+                        sendMsg(io, self.target_msg_queue, Msg{ .listener_error = fatal_err }) catch break;
+                        break;
+                    },
+                    error.SocketNotListening => unreachable,
+                    else => continue,
+                };
+                _ = self.connections_pool.allocateConnectionHandler(io, stream) catch |err| {
+                    stream.close(io);
+                    switch (err) {
+                        error.Canceled => break,
+                        else => continue,
+                    }
+                };
+            }
+        }
+    };
+
+    pub fn init(
+        addr: std.Io.net.IpAddress,
+        auth: *ztls.CertKeyPair,
+        trust: *ztls.crypto.x509.TrustStore,
+        authorized_ids: []const u32,
+    ) IotServer {
+        return IotServer {
+            .addr = addr,
+            .auth = auth,
+            .trust = trust,
+            .authorized_ids = authorized_ids,
+        };
+    }
+
+    fn sendMsg(io: std.Io, queue: *std.Io.Queue(Msg), msg: Msg) std.Io.Cancelable!void {
+        queue.putOne(io, msg) catch |err| switch (err) {
+            error.Closed => unreachable, // Server must cancel all coroutimes that send messages before closing queue
+            error.Canceled => return error.Canceled,
+        };
+    }
+
+    fn sigintHandler(io: std.Io, queue: *std.Io.Queue(Msg)) void {
+        sendMsg(io, queue, Msg{ .stop = {} }) catch {};
+    }
+
+    pub fn run(
+        self: *IotServer, 
+        io: std.Io,
+        gpa: std.mem.Allocator,
+        connections_alloc: std.mem.Allocator,
+        connections_pool: *std.heap.MemoryPool(ConnectionsPoolNode),
+    ) !void {
+        var queue_buf: [64]Msg = undefined;
+        var queue: std.Io.Queue(Msg) = .init(&queue_buf);
+        defer queue.close(io);
+
+        var sig_fut = try io.concurrent(signal.SignalHandler(.INT, sigintHandler).run, .{io, .{io, &queue}});
+        defer sig_fut.cancel(io);
+
+        var pool: ConnectionsPool = .init(connections_alloc, connections_pool, .{
+            .alloc = gpa,
+            .auth = self.auth,
+            .trust = self.trust,
+            .authorized_ids = self.authorized_ids,
+            .target_msg_queue = &queue, 
+        });
+        defer pool.deinit(io);
+
+        var server = try self.addr.listen(io, .{});
+        defer server.deinit(io);
+        var connections_listener: ConnectionListener = .init(&pool, &queue);
+        var listener_fut = try io.concurrent(ConnectionListener.run, .{
+            &connections_listener, io, &server
+        });
+        defer listener_fut.cancel(io);
+
+        std.debug.print("Listening for connections\n", .{});
+
+        while (true) {
+            const msg = try queue.getOne(io);
+            switch (msg) {
+                .new_connection => std.debug.print("New connection\n", .{}),
+                .stop => break,
+                .connection_error => |err| {
+                    std.debug.print("{s}\n", .{@errorName(err.connection_error)});
+                    pool.disposeConnectionHandler(io, err.handler) catch break;
+                },
+                .connection_verified => |ver| {
+                    std.debug.print("Connected {}\n", .{ver.id});
+                },
+                .listener_error => |err| {
+                    std.debug.print("Fatal listener error: {s}\n", .{@errorName(err)});
+                    break;
+                },
+                else => std.debug.print("Idk\n", .{}),
+            }
         }
     }
-
-    return try ret.toOwnedSlice(allocator);
-}
-
-pub fn test_ssl(allocator: std.mem.Allocator) !void {
-    const rt = try zio.Runtime.init(allocator, .{});
-    defer rt.deinit();
-    const io = rt.io();
-
-    const ROOT_CERTIFICATE = ztls.crypto.x509.Certificate.parseDer(ROOT_CERTIFICATE_DER) catch |err| {
-        std.debug.print("Failed to parse root certificate\n", .{});
-        return err;
-    };
-
-    var trust = try ztls.TrustStore.init();
-    defer trust.deinit();
-    try trust.addCertificate(&ROOT_CERTIFICATE);
-
-    var pair = ztls.CertKeyPair.fromFilePath(allocator, io, .cwd(), "chain.pem", "key.pem") catch |err| {
-        std.debug.print("Failed to get server cert and private key from chain.pem and key.pem\n", .{});
-        return err;
-    };
-    defer pair.deinit(allocator);
-
-    const authorized_ids = auth_ids_blk: {
-        var authorized_ids_file = std.Io.Dir.openFile(.cwd(), io, "authorized_ids", .{ .mode = .read_only }) catch |err|{
-            std.debug.print("Failed to open \"authorized_ids\" file\n", .{});
-            return err;
-        };
-        defer authorized_ids_file.close(io);
-
-        var diag: AuthorizedIDsReadDiagnostic = .{};
-        break :auth_ids_blk readAuthorizedIDs(io, allocator, authorized_ids_file, &diag) catch |err| {
-            std.debug.print("Failed to parse id. Line: {}\n", .{diag.line});
-            return err;
-        };
-    };
-    defer allocator.free(authorized_ids);
-
-    var iot_server: IotServer = .init(
-        try std.Io.net.IpAddress.parse("127.0.0.1", 13370),
-        &pair,
-        &trust,
-        authorized_ids,
-    );
-
-    // Limit connections in release, use debug allocator in debug
-    switch (builtin.mode) {
-        .Debug => { 
-            var connections_pool: std.heap.MemoryPool(IotServer.ConnectionsPoolNode) = .empty;
-            defer connections_pool.deinit(allocator);
-
-            try iot_server.run(io, allocator, allocator, &connections_pool);
-        },
-        .ReleaseFast, .ReleaseSmall, .ReleaseSafe => { 
-            const Pool = std.heap.MemoryPool(IotServer.ConnectionsPoolNode);
-            const pool_size: usize = 128;
-
-            var connections_buffer: [Pool.item_size * pool_size + Pool.item_alignment.toByteUnits()]u8 = undefined;
-            var connections_alloc: std.heap.FixedBufferAllocator = .init(&connections_buffer);
-            const alloc = connections_alloc.allocator();
-
-            var connections_pool: Pool = try .initCapacity(alloc, pool_size);
-            defer connections_pool.deinit(alloc);
-
-            try iot_server.run(io, allocator, alloc, &connections_pool);
-        },
-    }
-}
+};
