@@ -43,6 +43,8 @@ fn readAuthorizedIDs(
 
             if (line.len == 0) {
                 continue;
+            } else if (line[0] < '0' or line[0] > '9') {
+                return error.InvalidID;
             } else if (line.len > 1 and line[0] == '0') {
                 return error.InvalidID;
             } else {
