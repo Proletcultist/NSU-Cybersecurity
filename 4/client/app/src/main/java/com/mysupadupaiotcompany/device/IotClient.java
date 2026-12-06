@@ -36,8 +36,8 @@ import javax.net.ssl.TrustManagerFactory;
 public class IotClient {
     private static final String TAG = "IotClient";
 
-    private static final String LOCAL_DNS_DOMAIN = "iot-server.home.arpa";
-    private static final int SERVER_PORT = 8443;
+    private static final String LOCAL_DNS_DOMAIN = "iot-server.lan";
+    private static final int SERVER_PORT = 13370;
     private static final String EXPECTED_SERVER_HOSTNAME = "server.mysupadupaiotcompany.com";
     private static final String ALPN_PROTOCOL = "noname/1.0";
     private static final String SERVER_URI_PREFIX = "iot://server/";
