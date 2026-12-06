@@ -34,6 +34,8 @@ pub const IotServer = struct {
 
     pub const ConnectionsPoolNode = ConnectionsPool.PoolNode;
 
+    // TODO: Create a message queue for connection
+    // TODO: Add "ready" atomic boolean
     const ConnectionHandler = struct {
         stream: std.Io.net.Stream,
         auth: *ztls.CertKeyPair,
@@ -43,13 +45,6 @@ pub const IotServer = struct {
         pub const Measurement = struct {
             value: f64,
         };
-
-        fn sendMsgToServer(self: *ConnectionHandler, io: std.Io, msg: Msg) std.Io.Cancelable!void {
-            self.target_msg_queue.putOne(io, msg) catch |err| switch (err) {
-                error.Closed => unreachable, // ConnectionPool must cancel all connections before server will close queue
-                error.Canceled => |cancelation| return cancelation,
-            };
-        }
 
         fn getDeviceId(conn: *ztls.Connection) !u32 {
             if (conn.peer_certificates.len == 0) {
@@ -86,7 +81,7 @@ pub const IotServer = struct {
             // TODO: Implement
             defer self.stream.close(io);
 
-            try self.sendMsgToServer(io, Msg{ .new_connection = self });
+            try sendMsg(io, self.target_msg_queue, Msg{ .new_connection = self });
 
             var input_buffer: [ztls.input_buffer_len]u8 = undefined;
             var output_buffer: [ztls.output_buffer_len]u8 = undefined;
@@ -110,7 +105,7 @@ pub const IotServer = struct {
 
             const id = try getDeviceId(&conn);
 
-            try self.sendMsgToServer(io, Msg{ .connection_verified = .{
+            try sendMsg(io, self.target_msg_queue, Msg{ .connection_verified = .{
                 .handler = self,
                 .id = id,
             }});
@@ -127,7 +122,7 @@ pub const IotServer = struct {
             self.run_impl(io, alloc) catch |err| switch (err) {
                 error.Canceled => return,
                 else => |connection_err| {
-                    self.sendMsgToServer(io, Msg {
+                    sendMsg(io, self.target_msg_queue, Msg {
                         .connection_error = .{
                             .handler = self,
                             .connection_error = connection_err,
@@ -186,7 +181,6 @@ pub const IotServer = struct {
                 defer self.pool_mtx.unlock(io);
 
                 const new_node = try self.pool.create(self.alloc);
-                // TODO Create a message queue for connection
                 new_node.*.handler = .{
                     .stream = stream,
                     .auth = self.handler_options.auth,
@@ -255,9 +249,9 @@ pub const IotServer = struct {
             };
         }
 
+        // TODO: Send error if accept failed
         pub fn run(self: *ConnectionListener, io: std.Io, server: *std.Io.net.Server) void {
             while (true) {
-                // TODO: Maybe send some message to log if error occures
                 const stream = server.accept(io) catch |err| switch (err) {
                     error.Canceled => break,
                     else => continue,
@@ -285,13 +279,18 @@ pub const IotServer = struct {
         };
     }
 
-    fn send_stop(io: std.Io, queue: *std.Io.Queue(Msg)) void {
-        queue.putOne(io, Msg{ .stop = {} }) catch |err| switch (err) {
-            error.Closed => unreachable, // Server must cancel all connections before closing queue
-            error.Canceled => return,
+    fn sendMsg(io: std.Io, queue: *std.Io.Queue(Msg), msg: Msg) std.Io.Cancelable!void {
+        queue.putOne(io, msg) catch |err| switch (err) {
+            error.Closed => unreachable, // Server must cancel all coroutimes that send messages before closing queue
+            error.Canceled => return error.Canceled,
         };
     }
 
+    fn sigintHandler(io: std.Io, queue: *std.Io.Queue(Msg)) void {
+        sendMsg(io, queue, Msg{ .stop = {} }) catch {};
+    }
+
+    // TODO: Accept slice of u32 - authorized ids
     pub fn run(
         self: *IotServer, 
         io: std.Io,
@@ -303,7 +302,7 @@ pub const IotServer = struct {
         var queue: std.Io.Queue(Msg) = .init(&queue_buf);
         defer queue.close(io);
 
-        var sig_fut = try io.concurrent(signal.SignalHandler(.INT, send_stop).run, .{io, .{io, &queue}});
+        var sig_fut = try io.concurrent(signal.SignalHandler(.INT, sigintHandler).run, .{io, .{io, &queue}});
         defer sig_fut.cancel(io);
 
         var pool: ConnectionsPool = .init(connections_alloc, connections_pool, .{
