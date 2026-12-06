@@ -50,8 +50,8 @@ public interface Message {
         }
 
         public enum SensorType {
-            TEMPERATURE(1),
-            AIR_PRESSURE(2);
+            TEMPERATURE((byte) 1),
+            AIR_PRESSURE((byte) 2);
 
             private final byte code;
             SensorType(byte code) { this.code = code; }
@@ -71,7 +71,7 @@ public interface Message {
         }
     }
 
-    public abstract class Command extends Message {
+    public abstract class Command implements Message {
         public abstract CommandType getCommandType();
 
         @Override
@@ -79,7 +79,7 @@ public interface Message {
             return MessageType.COMMAND;
         }
 
-        public class SetMeasurementDelay extends Command {
+        public static class SetMeasurementDelay extends Command {
             private final int delay;
 
             public SetMeasurementDelay(int delay) {
@@ -96,14 +96,14 @@ public interface Message {
             }
         }
 
-        public class SwitchToEco extends Command {
+        public static class SwitchToEco extends Command {
             @Override
             public CommandType getCommandType() {
                 return CommandType.SWITCH_TO_ECO;
             }
         }
 
-        public class SwitchToNormal extends Command {
+        public static class SwitchToNormal extends Command {
             @Override
             public CommandType getCommandType() {
                 return CommandType.SWITCH_TO_NORMAL;
@@ -117,6 +117,9 @@ public interface Message {
 
             private final byte code;
             CommandType(byte code) { this.code = code; }
+            public byte getCode() {
+                return code;
+            }
 
             public static CommandType fromCode(byte code) throws IOException {
                 for (CommandType t : values()) {
@@ -146,28 +149,4 @@ public interface Message {
         }
     }
 
-    public static final class Message {
-        private final MessageType type;
-        private final Measurement measurement;
-        private final Command command;
-
-        public MessageType getType() {
-            return type;
-        }
-
-        private Message(int tag, Measurement measurement, Command command) {
-            this.tag = tag;
-            this.measurement = measurement;
-            this.command = command;
-        }
-
-        public static Message ofMeasurement(SensorType type, double value) {
-            return new Message(TAG_MEASUREMENT, new Measurement(type, value), null);
-        }
-
-        public static Message ofCommandAck(Command cmd) {
-            return new Message(TAG_COMMAND_ACK, null, cmd);
-        }
-
-    }
 }

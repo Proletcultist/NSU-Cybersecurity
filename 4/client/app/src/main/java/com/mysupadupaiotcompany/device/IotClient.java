@@ -78,12 +78,17 @@ public class IotClient {
         if (!running.compareAndSet(true, false)) return;
 
         state.wakeSleepers();
-        closeQuietly(sslSocket);
 
         interruptQuietly(connectThread);
         interruptQuietly(readerThread);
         interruptQuietly(writerThread);
         interruptQuietly(measurementThread);
+
+        final Socket socketToClose = this.sslSocket;
+        this.sslSocket = null;
+        if (socketToClose != null) {
+            new Thread(() -> closeQuietly(socketToClose), "iot-close").start();
+        }
     }
 
     private void connectAndStartWorkers() {
@@ -212,15 +217,15 @@ public class IotClient {
 
                 Message.Command cmd = (Message.Command) msg;
                 switch (cmd.getCommandType()) {
-                    case Message.Command.CommandType.SWITCH_TO_ECO:
+                    case SWITCH_TO_ECO:
                         state.setMode(DeviceState.Mode.ECO);
                         Log.i(TAG, "Command received: SWITCH_TO_ECO");
                         break;
-                    case Message.Command.CommandType.SWITCH_TO_NORMAL:
+                    case SWITCH_TO_NORMAL:
                         state.setMode(DeviceState.Mode.NORMAL);
                         Log.i(TAG, "Command received: SWITCH_TO_NORMAL");
                         break;
-                    case Message.Command.CommandType.SET_MEASUREMENT_DELAY:
+                    case SET_MEASUREMENT_DELAY:
                         Message.Command.SetMeasurementDelay smd = 
                             (Message.Command.SetMeasurementDelay) cmd;
 
