@@ -199,6 +199,15 @@ pub const IotServer = struct {
             return &new_node.*.handler;
         }
 
+        pub fn runConnectionHandler(self: *ConnectionsPool, io: std.Io, gpa: std.mem.Allocator, handler: *ConnectionHandler) std.Io.ConcurrentError!void {
+            _ = self;
+            const pool_node: *ConnectionsPoolNode = @fieldParentPtr("handler", handler);
+
+            pool_node.*.future = try io.concurrent(ConnectionHandler.run, .{
+                handler, io, gpa,
+            });
+        }
+
         pub fn disposeConnectionHandler(self: *ConnectionsPool, io: std.Io, handler: *ConnectionHandler) std.Io.Cancelable!void {
             const pool_node: *PoolNode = @fieldParentPtr("handler", handler);
 
@@ -349,12 +358,7 @@ pub const IotServer = struct {
                 .new_connection => |handler| {
                     try log_writer.print("New connection {f}\n", .{handler.stream.socket.address});
                     try log_writer.flush();
-
-                    const pool_node: *ConnectionsPoolNode = @fieldParentPtr("handler", handler);
-
-                    pool_node.*.future = try io.concurrent(ConnectionHandler.run, .{
-                        handler, io, gpa,
-                    });
+                    try pool.runConnectionHandler(io, gpa, handler);
                 },
                 .connection_error => |err| {
                     try log_writer.print("{s}\n", .{@errorName(err.connection_error)});
