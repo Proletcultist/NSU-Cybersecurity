@@ -30,6 +30,9 @@ pub const IotServer = struct {
         connection_verified: ConnectionVerified,
         connection_error: ConnectionError,
         measurement: ConnectionHandler.Measurement,
+
+        // From ConnectionListener
+        listener_error: anyerror,
     };
 
     pub const ConnectionsPoolNode = ConnectionsPool.PoolNode;
@@ -242,18 +245,24 @@ pub const IotServer = struct {
 
     const ConnectionListener = struct {
         connections_pool: *ConnectionsPool,
+        target_msg_queue: *std.Io.Queue(Msg),
 
-        pub fn init(connections_pool: *ConnectionsPool) ConnectionListener {
+        pub fn init(connections_pool: *ConnectionsPool, target_msg_queue: *std.Io.Queue(Msg)) ConnectionListener {
             return ConnectionListener {
                 .connections_pool = connections_pool,
+                .target_msg_queue = target_msg_queue,
             };
         }
 
-        // TODO: Send error if accept failed
         pub fn run(self: *ConnectionListener, io: std.Io, server: *std.Io.net.Server) void {
             while (true) {
                 const stream = server.accept(io) catch |err| switch (err) {
                     error.Canceled => break,
+                    error.NetworkDown, error.Unexpected => |fatal_err| {
+                        sendMsg(io, self.target_msg_queue, Msg{ .listener_error = fatal_err }) catch break;
+                        break;
+                    },
+                    error.SocketNotListening => unreachable,
                     else => continue,
                 };
                 _ = self.connections_pool.allocateConnectionHandler(io, stream) catch |err| {
@@ -315,7 +324,7 @@ pub const IotServer = struct {
 
         var server = try self.addr.listen(io, .{});
         defer server.deinit(io);
-        var connections_listener: ConnectionListener = .init(&pool);
+        var connections_listener: ConnectionListener = .init(&pool, &queue);
         var listener_fut = try io.concurrent(ConnectionListener.run, .{
             &connections_listener, io, &server
         });
@@ -327,11 +336,15 @@ pub const IotServer = struct {
                 .new_connection => std.debug.print("New connection\n", .{}),
                 .stop => break,
                 .connection_error => |err| {
-                    std.debug.print("{any}\n", .{err.connection_error});
+                    std.debug.print("{s}\n", .{@errorName(err.connection_error)});
                     pool.disposeConnectionHandler(io, err.handler) catch break;
                 },
                 .connection_verified => |ver| {
                     std.debug.print("Connected {}\n", .{ver.id});
+                },
+                .listener_error => |err| {
+                    std.debug.print("Fatal listener error: {s}", .{@errorName(err)});
+                    break;
                 },
                 else => std.debug.print("Idk\n", .{}),
             }
