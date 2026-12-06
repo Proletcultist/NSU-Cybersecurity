@@ -308,13 +308,19 @@ pub const IotServer = struct {
         sendMsg(io, queue, Msg{ .stop = {} }) catch {};
     }
 
+    // TODO: accept reader and writer
+    // - Run coroutine which will read commands from reader
     pub fn run(
         self: *IotServer, 
         io: std.Io,
         gpa: std.mem.Allocator,
         connections_alloc: std.mem.Allocator,
         connections_pool: *std.heap.MemoryPool(ConnectionsPoolNode),
+        log_writer: *std.Io.Writer,
+        user_input_reader: *std.Io.Reader,
     ) !void {
+        _ = user_input_reader;
+
         var queue_buf: [64]Msg = undefined;
         var queue: std.Io.Queue(Msg) = .init(&queue_buf);
         defer queue.close(io);
@@ -339,25 +345,39 @@ pub const IotServer = struct {
         });
         defer listener_fut.cancel(io);
 
-        std.debug.print("Listening for connections\n", .{});
+        try log_writer.print("Listening for connections\n", .{});
+        try log_writer.flush();
 
         while (true) {
             const msg = try queue.getOne(io);
             switch (msg) {
-                .new_connection => std.debug.print("New connection\n", .{}),
-                .stop => break,
+                .stop => {
+                    try log_writer.print("Stopping server...\n", .{});
+                    try log_writer.flush();
+                    break;
+                },
+                .new_connection => |conn| {
+                    try log_writer.print("New connection {f}\n", .{conn.stream.socket.address});
+                    try log_writer.flush();
+                },
                 .connection_error => |err| {
-                    std.debug.print("{s}\n", .{@errorName(err.connection_error)});
+                    try log_writer.print("{s}\n", .{@errorName(err.connection_error)});
+                    try log_writer.flush();
                     pool.disposeConnectionHandler(io, err.handler) catch break;
                 },
                 .connection_verified => |ver| {
-                    std.debug.print("Connected {}\n", .{ver.id});
+                    try log_writer.print("Connected {}\n", .{ver.id});
+                    try log_writer.flush();
                 },
                 .listener_error => |err| {
-                    std.debug.print("Fatal listener error: {s}\n", .{@errorName(err)});
+                    try log_writer.print("Fatal listener error: {s}\n", .{@errorName(err)});
+                    try log_writer.flush();
                     break;
                 },
-                else => std.debug.print("Idk\n", .{}),
+                else => {
+                    try log_writer.print("Idk\n", .{});
+                    try log_writer.flush();
+                },
             }
         }
     }

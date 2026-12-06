@@ -70,8 +70,17 @@ pub fn main(init: std.process.Init) !void {
     defer rt.deinit();
     const io = rt.io();
 
+    var stderr_buffer: [1024]u8 = undefined;
+    var stderr_writer = std.Io.File.stderr().writer(io, &stderr_buffer);
+    var stderr = &stderr_writer.interface;
+
+    var stdin_buffer: [1024]u8 = undefined;
+    var stdin_reader = std.Io.File.stdin().reader(io, &stdin_buffer);
+    const stdin = &stdin_reader.interface;
+
     const ROOT_CERTIFICATE = ztls.crypto.x509.Certificate.parseDer(ROOT_CERTIFICATE_DER) catch |err| {
-        std.debug.print("Failed to parse root certificate\n", .{});
+        try stderr.print("Failed to parse root certificate\n", .{});
+        try stderr.flush();
         return err;
     };
 
@@ -80,21 +89,24 @@ pub fn main(init: std.process.Init) !void {
     try trust.addCertificate(&ROOT_CERTIFICATE);
 
     var pair = ztls.CertKeyPair.fromFilePath(allocator, io, .cwd(), "chain.pem", "key.pem") catch |err| {
-        std.debug.print("Failed to get server cert and private key from chain.pem and key.pem\n", .{});
+        try stderr.print("Failed to get server cert and private key from chain.pem and key.pem\n", .{});
+        try stderr.flush();
         return err;
     };
     defer pair.deinit(allocator);
 
     const authorized_ids = auth_ids_blk: {
         var authorized_ids_file = std.Io.Dir.openFile(.cwd(), io, "authorized_ids", .{ .mode = .read_only }) catch |err|{
-            std.debug.print("Failed to open \"authorized_ids\" file\n", .{});
+            try stderr.print("Failed to open \"authorized_ids\" file\n", .{});
+            try stderr.flush();
             return err;
         };
         defer authorized_ids_file.close(io);
 
         var diag: AuthorizedIDsReadDiagnostic = .{};
         break :auth_ids_blk readAuthorizedIDs(io, allocator, authorized_ids_file, &diag) catch |err| {
-            std.debug.print("Failed to parse id. Line: {}\n", .{diag.line});
+            try stderr.print("Failed to parse id. Line: {}\n", .{diag.line});
+            try stderr.flush();
             return err;
         };
     };
@@ -113,7 +125,11 @@ pub fn main(init: std.process.Init) !void {
             var connections_pool: std.heap.MemoryPool(IotServer.ConnectionsPoolNode) = .empty;
             defer connections_pool.deinit(allocator);
 
-            try iot_server.run(io, allocator, allocator, &connections_pool);
+            try iot_server.run(
+                io, allocator, allocator,
+                &connections_pool, 
+                stderr, stdin,
+            );
         },
         .ReleaseFast, .ReleaseSmall, .ReleaseSafe => { 
             const Pool = std.heap.MemoryPool(IotServer.ConnectionsPoolNode);
@@ -126,7 +142,11 @@ pub fn main(init: std.process.Init) !void {
             var connections_pool: Pool = try .initCapacity(alloc, pool_size);
             defer connections_pool.deinit(alloc);
 
-            try iot_server.run(io, allocator, alloc, &connections_pool);
+            try iot_server.run(
+                io, allocator, alloc, 
+                &connections_pool,
+                stderr, stdin,
+            );
         },
     }
 }
