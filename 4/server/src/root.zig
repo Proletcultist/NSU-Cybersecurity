@@ -2,6 +2,7 @@ const std = @import("std");
 pub const ztls = @import("ztls");
 const signal = @import("signal.zig");
 const san_parse = @import("san_parse.zig");
+const protocol = @import("protocol.zig");
 
 pub const IotServer = struct {
     addr: std.Io.net.IpAddress,
@@ -11,6 +12,8 @@ pub const IotServer = struct {
 
     const PROTOCOL_VERSION_NAME = "noname/1.0";
     const EXPECTED_DEVICE_DOMAIN = "device.mysupadupaiotcompany.com";
+
+    const ProtocolMessage = protocol.Message;
 
     const ConnectionError = struct {
         handler: *ConnectionHandler,
@@ -36,7 +39,7 @@ pub const IotServer = struct {
         new_connection: *ConnectionHandler,
         connection_verified: ConnectionVerified,
         connection_error: ConnectionError,
-        measurement: ConnectionHandler.Measurement,
+        measurement: protocol.Measurement,
 
         // From ConnectionListener
         listener_error: anyerror,
@@ -44,8 +47,6 @@ pub const IotServer = struct {
 
     pub const ConnectionsPoolNode = ConnectionsPool.PoolNode;
 
-    // TODO: Create a message queue for connection
-    // TODO: Add "ready" atomic boolean
     const ConnectionHandler = struct {
         stream: std.Io.net.Stream,
         auth: *ztls.CertKeyPair,
@@ -53,9 +54,9 @@ pub const IotServer = struct {
         authorized_ids: []const u32,
         target_msg_queue: *std.Io.Queue(Msg),
 
-        pub const Measurement = struct {
-            value: f64,
-        };
+        ready: std.atomic.Value(bool) = .init(false),
+        connection_msg_queue_buffer: [64]ProtocolMessage = undefined,
+        connection_msg_queue: std.Io.Queue(ProtocolMessage),
 
         fn getDeviceId(conn: *ztls.Connection) !u32 {
             if (conn.peer_certificates.len == 0) {
@@ -197,6 +198,7 @@ pub const IotServer = struct {
                     .trust = self.handler_options.trust,
                     .authorized_ids = self.handler_options.authorized_ids,
                     .target_msg_queue = self.handler_options.target_msg_queue,
+                    .connection_msg_queue = .init(&new_node.*.handler.connection_msg_queue_buffer),
                 },
             };
 
@@ -300,6 +302,7 @@ pub const IotServer = struct {
 
         pub fn run(self: *UserInputHandler, io: std.Io, reader: *std.Io.Reader) void {
             var delay_acc: ?u32 = null;
+            var skip_digits = false;
 
             while (true) {
                 const byte = reader.takeByte() catch |err| switch (err) {
@@ -315,47 +318,39 @@ pub const IotServer = struct {
 
                 switch (byte) {
                     '0'...'9' => {
-                        const digit: u32 = byte - '0';
-                        const current = delay_acc orelse 0;
+                        if (!skip_digits) {
+                            const digit: u32 = byte - '0';
+                            const current = delay_acc orelse 0;
 
-                        const mul = @mulWithOverflow(current, 10);
-                        const add = @addWithOverflow(mul[0], digit);
-                        if (mul[1] != 0 or add[1] != 0) {
-                            delay_acc = null;
-                            while (true) {
-                                const skip = reader.takeByte() catch |err| switch (err) {
-                                    error.EndOfStream => {
-                                        sendMsg(io, self.target_msg_queue, Msg{ .stop = {} }) catch break;
-                                        break;
-                                    },
-                                    error.ReadFailed => {
-                                        sendMsg(io, self.target_msg_queue, Msg{ .user_input_error = error.ReadFailed }) catch break;
-                                        break;
-                                    },
-                                };
-                                if (skip < '0' or skip > '9') {
-                                    break;
-                                }
+                            const mul = @mulWithOverflow(current, 10);
+                            const add = @addWithOverflow(mul[0], digit);
+                            if (mul[1] != 0 or add[1] != 0) {
+                                delay_acc = null;
+                                skip_digits = true;
+                            } else {
+                                delay_acc = add[0];
                             }
-                        } else {
-                            delay_acc = add[0];
                         }
                     },
                     'd' => {
+                        skip_digits = false;
                         if (delay_acc) |delay| {
                             delay_acc = null;
                             sendMsg(io, self.target_msg_queue, Msg{ .change_delay = delay }) catch break;
                         }
                     },
                     'e' => {
+                        skip_digits = false;
                         delay_acc = null;
                         sendMsg(io, self.target_msg_queue, Msg{ .turn_on_eco = {} }) catch break;
                     },
                     'n' => {
+                        skip_digits = false;
                         delay_acc = null;
                         sendMsg(io, self.target_msg_queue, Msg{ .turn_on_normal = {} }) catch break;
                     },
                     else => {
+                        skip_digits = false;
                         delay_acc = null;
                     },
                 }
@@ -386,6 +381,35 @@ pub const IotServer = struct {
 
     fn sigintHandler(io: std.Io, queue: *std.Io.Queue(Msg)) void {
         sendMsg(io, queue, Msg{ .stop = {} }) catch {};
+    }
+
+    fn broadcastMessageToDevices(io: std.Io, connections_pool: *ConnectionsPool, msg: ProtocolMessage) std.Io.Cancelable!void {
+        var targets = get_targets_blk: {
+            try connections_pool.pool_mtx.lock(io);
+            defer connections_pool.pool_mtx.unlock(io);
+
+            const ret = connections_pool.active_connections;
+            connections_pool.active_connections = .{};
+
+            break :get_targets_blk ret;
+        };
+        defer {
+            connections_pool.pool_mtx.lockUncancelable(io);
+            defer connections_pool.pool_mtx.unlock(io);
+
+            connections_pool.active_connections.concatByMoving(&targets);
+        }
+
+        var current = targets.first;
+        while (current) |node| : (current = node.next) {
+            const pool_node: *ConnectionsPoolNode = @fieldParentPtr("node", node);
+            if (pool_node.handler.ready.load(.unordered)) {
+                pool_node.handler.connection_msg_queue.putOne(io, msg) catch |err| switch (err) {
+                    error.Closed => continue,
+                    error.Canceled => return error.Canceled,
+                };
+            }
+        }
     }
 
     pub fn run(
@@ -452,19 +476,37 @@ pub const IotServer = struct {
                     try log_writer.flush();
                 },
                 .turn_on_eco => {
-                    try log_writer.print("Switching devices to eco mode\n", .{});
+                    try log_writer.print("Switching devices to eco mode...\n", .{});
                     try log_writer.flush();
-                    // TODO: Broadcast command to verified connections
+                    broadcastMessageToDevices(io, &pool, ProtocolMessage{ 
+                        .command = .{
+                            .switch_to_eco = {},
+                        },
+                    }) catch break;
+                    try log_writer.print("Successful\n", .{});
+                    try log_writer.flush();
                 },
                 .turn_on_normal => {
-                    try log_writer.print("Switching devices to normal mode\n", .{});
+                    try log_writer.print("Switching devices to normal mode...\n", .{});
                     try log_writer.flush();
-                    // TODO: Broadcast command to verified connections
+                    broadcastMessageToDevices(io, &pool, ProtocolMessage{ 
+                        .command = .{
+                            .switch_to_normal = {},
+                        },
+                    }) catch break;
+                    try log_writer.print("Successful\n", .{});
+                    try log_writer.flush();
                 },
                 .change_delay => |delay| {
-                    try log_writer.print("Changing delay to {}\n", .{delay});
+                    try log_writer.print("Changing delay to {}...\n", .{delay});
                     try log_writer.flush();
-                    // TODO: Broadcast command to verified connections
+                    broadcastMessageToDevices(io, &pool, ProtocolMessage{ 
+                        .command = .{
+                            .set_measurement_delay = delay,
+                        },
+                    }) catch break;
+                    try log_writer.print("Successful\n", .{});
+                    try log_writer.flush();
                 },
                 .user_input_error => |err| {
                     try log_writer.print("Fatal user input error: {s}\n", .{@errorName(err)});
