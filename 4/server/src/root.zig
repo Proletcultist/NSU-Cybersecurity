@@ -3,6 +3,7 @@ pub const ztls = @import("ztls");
 const signal = @import("signal.zig");
 const san_parse = @import("san_parse.zig");
 const protocol = @import("protocol.zig");
+const timeout = @import("timeout.zig");
 
 pub const IotServer = struct {
     addr: std.Io.net.IpAddress,
@@ -58,12 +59,18 @@ pub const IotServer = struct {
         connection_msg_queue: std.Io.Queue(protocol.Command),
         ack_sync: PendingAck = .{},
 
+        // Default timeout is 10 seconds, will be changed if device change its' delay
+        read_timeout: std.Io.Duration = .fromSeconds(10),
+
         const COMMAND_ACK_TIMEOUT: std.Io.Timeout = .{
             .duration = .{
-                .raw = .fromSeconds(1),
-                .clock = .real,
+                .raw = .fromSeconds(2),
+                .clock = .awake,
             },
         };
+        const HANDSHAKE_TIMEOUT: std.Io.Duration = .fromSeconds(1);
+        const WRITE_TIMEOUT: std.Io.Duration = .fromSeconds(2);
+        const READ_TIMEOUT_PADDING: u32 = 1000; // 1000 ms
 
         const PendingAck = struct {
             mtx: std.Io.Mutex = .init,
@@ -75,6 +82,11 @@ pub const IotServer = struct {
             reader: anyerror,
             writer: anyerror,
         };
+
+        fn writeFlush(msg: protocol.Message, writer: *std.Io.Writer) !void {
+            try msg.write(writer);
+            try writer.flush();
+        }
 
         fn writeLoop(
             self: *ConnectionHandler,
@@ -96,8 +108,7 @@ pub const IotServer = struct {
                     .command = cmd,
                 };
 
-                try msg.write(writer);
-                try writer.flush();
+                try try timeout.runWithTimeout(io, WRITE_TIMEOUT, writeFlush, .{msg, writer});
 
                 try self.ack_sync.mtx.lock(io);
                 defer self.ack_sync.mtx.unlock(io);
@@ -118,7 +129,7 @@ pub const IotServer = struct {
         ) anyerror!noreturn {
             const reader = &tls_reader.interface;
             while (true) {
-                const msg = protocol.Message.read(reader) catch |err| switch (err) {
+                const msg = (try timeout.runWithTimeout(io, self.read_timeout, protocol.Message.read, .{reader})) catch |err| switch (err) {
                     error.EndOfStream => return error.ConnectionClosed,
                     error.MalformedMessage => return error.MalformedMessage,
                     error.ReadFailed => return tls_reader.err.?,
@@ -142,6 +153,12 @@ pub const IotServer = struct {
 
                         if (!std.meta.eql(ack.command, expected)) {
                             return error.MismatchedCommandAck;
+                        }
+                        switch (ack.command) {
+                            .set_measurement_delay => |ms| {
+                                self.read_timeout = .fromMilliseconds(ms +| READ_TIMEOUT_PADDING);
+                            },
+                            else => {}
                         }
 
                         self.ack_sync.expected_command = null;
@@ -191,19 +208,14 @@ pub const IotServer = struct {
             writeLoop(self, io, tls_writer) catch |err| return err;
         }
 
-        // The run_impl must end only because of:
-        // - Cancelation from IotServer
-        // - Error during client handling
-        fn run_impl(self: *ConnectionHandler, io: std.Io, alloc: std.mem.Allocator) !noreturn {
-            defer self.connection_msg_queue.close(io); 
-
-            var input_buffer: [ztls.input_buffer_len]u8 = undefined;
-            var output_buffer: [ztls.output_buffer_len]u8 = undefined;
-            var input = self.stream.reader(io, &input_buffer);
-            var output = self.stream.writer(io, &output_buffer);
-
-            // TODO: Add timeout
-            var conn = ztls.server(&input.interface, &output.interface, .{
+        fn handshake(
+            self: *ConnectionHandler,
+            io: std.Io, 
+            alloc: std.mem.Allocator,
+            input: *std.Io.Reader,
+            output: *std.Io.Writer,
+        ) !ztls.Connection {
+            return ztls.server(input, output, .{
                 .io = io,
                 .gpa = alloc,
                 .auth = self.auth,
@@ -215,6 +227,23 @@ pub const IotServer = struct {
                 .alpn_protocols = &.{ PROTOCOL_VERSION_NAME },
                 .keep_peer_certificates = true,
             }) catch |err| return err;
+        }
+
+        // The run_impl must end only because of:
+        // - Cancelation from IotServer
+        // - Error during client handling
+        fn run_impl(self: *ConnectionHandler, io: std.Io, alloc: std.mem.Allocator) !noreturn {
+            defer self.connection_msg_queue.close(io); 
+
+            var input_buffer: [ztls.input_buffer_len]u8 = undefined;
+            var output_buffer: [ztls.output_buffer_len]u8 = undefined;
+            var input = self.stream.reader(io, &input_buffer);
+            var output = self.stream.writer(io, &output_buffer);
+
+            var conn = try try timeout.runWithTimeout(io, HANDSHAKE_TIMEOUT, handshake, .{
+                self, io, alloc,
+                &input.interface, &output.interface,
+            });
             defer conn.deinit();
 
             var read_buffer: [16 * 1024]u8 = undefined;
@@ -360,7 +389,7 @@ pub const IotServer = struct {
             while (current) |node| {
                 const next = node.next;
 
-                const pool_node: *PoolNode = @fieldParentPtr("node", node);
+                const pool_node: *PoolNode = @alignCast(@fieldParentPtr("node", node));
                 self.disposeConnectionHandlerNoLock(io, &pool_node.*.handler);
 
                 current = next;
@@ -510,7 +539,7 @@ pub const IotServer = struct {
 
         var current = targets.first;
         while (current) |node| : (current = node.next) {
-            const pool_node: *ConnectionsPoolNode = @fieldParentPtr("node", node);
+            const pool_node: *ConnectionsPoolNode = @alignCast(@fieldParentPtr("node", node));
             if (pool_node.handler.ready.load(.acquire)) {
                 pool_node.handler.connection_msg_queue.putOne(io, cmd) catch |err| switch (err) {
                     error.Closed => continue,
