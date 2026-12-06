@@ -14,7 +14,7 @@ public class DeviceState {
     private final Object delayLock = new Object();
 
     private volatile Mode mode = Mode.NORMAL;
-    private volatile long delayMs = 2000; // default 2000 ms
+    private volatile long delayMs = 2000;
     private volatile double temperature = 22.5;
     private volatile double airPressure = 1013.25;
     private volatile Listener listener;
@@ -53,9 +53,8 @@ public class DeviceState {
     }
 
     public void setDelayMs(long newDelayMs) {
-        long clamped = Math.max(100, newDelayMs);
         synchronized (delayLock) {
-            this.delayMs = clamped;
+            this.delayMs = newDelayMs;
             delayLock.notifyAll();
         }
         notifyListener();

@@ -53,7 +53,7 @@ public class IotClient {
     private final StatusCallback callback;
 
     private final AtomicBoolean running = new AtomicBoolean(false);
-    private final BlockingQueue<Protocol.Message> sendQueue = new LinkedBlockingQueue<>(64);
+    private final BlockingQueue<Message> sendQueue = new LinkedBlockingQueue<>(64);
 
     private volatile SSLSocket sslSocket;
     private Thread connectThread;
@@ -88,14 +88,11 @@ public class IotClient {
 
     private void connectAndStartWorkers() {
         try {
-            // 1. Load Root CA and Device Cert + Private Key from res/raw
             SSLContext sslContext = buildSslContext();
 
-            // 2. Resolve local DNS domain (.home.arpa)
             InetAddress resolvedIp = InetAddress.getByName(LOCAL_DNS_DOMAIN);
             Log.i(TAG, "Resolved " + LOCAL_DNS_DOMAIN + " -> " + resolvedIp.getHostAddress());
 
-            // 3. Connect raw TCP to resolved IP, then wrap with TLS using EXPECTED_SERVER_HOSTNAME for SNI
             Socket rawSocket = new Socket();
             rawSocket.connect(new InetSocketAddress(resolvedIp, SERVER_PORT), 5000);
 
@@ -111,13 +108,11 @@ public class IotClient {
 
             socket.startHandshake();
 
-            // Verify ALPN negotiation
             String negotiatedAlpn = socket.getApplicationProtocol();
             if (!ALPN_PROTOCOL.equals(negotiatedAlpn)) {
                 throw new IOException("Unexpected ALPN protocol: " + negotiatedAlpn);
             }
 
-            // Explicit hostname verification against server.mysupadupaiotcompany.com
             SSLSession session = socket.getSession();
             HostnameVerifier verifier = HttpsURLConnection.getDefaultHostnameVerifier();
             if (!verifier.verify(EXPECTED_SERVER_HOSTNAME, session)) {
@@ -125,12 +120,10 @@ public class IotClient {
                         "Hostname verification failed for " + EXPECTED_SERVER_HOSTNAME);
             }
 
-            // 4. Extract and log Server ID from peer certificate SAN URI
             long serverId = extractServerId(session);
             Log.i(TAG, "TLS handshake succeeded. Connected to Server ID: " + serverId);
             callback.onConnected(serverId);
 
-            // 5. Start the three worker threads
             DataInputStream in = new DataInputStream(new BufferedInputStream(socket.getInputStream()));
             DataOutputStream out = new DataOutputStream(new BufferedOutputStream(socket.getOutputStream()));
 
@@ -208,34 +201,36 @@ public class IotClient {
         throw new IOException("NoValidServerURI in server certificate SAN");
     }
 
-    // Thread 1: Read commands, update device state, enqueue CommandAck
     private void runReaderLoop(DataInputStream in) {
         try {
             while (running.get()) {
-                Protocol.Message msg = Protocol.Message.read(in);
-                if (msg.tag != Protocol.TAG_COMMAND) {
-                    Log.w(TAG, "Ignoring unexpected message tag from server: " + msg.tag);
+                Message msg = Codec.read(in);
+                if (msg.getMessageType() != Message.MessageType.COMMAND) {
+                    Log.w(TAG, "Ignoring unexpected message tag from server: " + msg.getMessageType().name());
                     continue;
                 }
 
-                Protocol.Command cmd = msg.command;
-                switch (cmd.type) {
-                    case SWITCH_TO_ECO:
+                Message.Command cmd = (Message.Command) msg;
+                switch (cmd.getCommandType()) {
+                    case Message.Command.CommandType.SWITCH_TO_ECO:
                         state.setMode(DeviceState.Mode.ECO);
                         Log.i(TAG, "Command received: SWITCH_TO_ECO");
                         break;
-                    case SWITCH_TO_NORMAL:
+                    case Message.Command.CommandType.SWITCH_TO_NORMAL:
                         state.setMode(DeviceState.Mode.NORMAL);
                         Log.i(TAG, "Command received: SWITCH_TO_NORMAL");
                         break;
-                    case SET_MEASUREMENT_DELAY:
-                        long delayMs = Integer.toUnsignedLong(cmd.delay);
+                    case Message.Command.CommandType.SET_MEASUREMENT_DELAY:
+                        Message.Command.SetMeasurementDelay smd = 
+                            (Message.Command.SetMeasurementDelay) cmd;
+
+                        long delayMs = Integer.toUnsignedLong(smd.getDelay());
                         state.setDelayMs(delayMs);
                         Log.i(TAG, "Command received: SET_MEASUREMENT_DELAY = " + delayMs + " ms");
                         break;
                 }
 
-                sendQueue.put(Protocol.Message.ofCommandAck(cmd));
+                sendQueue.put(new Message.Command.CommandAck(cmd));
             }
         } catch (Exception e) {
             if (running.get()) {
@@ -245,12 +240,11 @@ public class IotClient {
         }
     }
 
-    // Thread 2: Drain sendQueue and write to TLS socket
     private void runWriterLoop(DataOutputStream out) {
         try {
             while (running.get()) {
-                Protocol.Message msg = sendQueue.take();
-                msg.write(out);
+                Message msg = sendQueue.take();
+                Codec.write(msg, out);
             }
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
@@ -262,20 +256,17 @@ public class IotClient {
         }
     }
 
-    // Thread 3: Periodically enqueue measurements based on current delay
     private void runMeasurementLoop() {
         try {
             while (running.get()) {
                 state.sleepForCurrentDelay();
                 if (!running.get()) break;
 
-                // Always send temperature; in ECO mode skip air pressure to save power
-                sendQueue.put(Protocol.Message.ofMeasurement(
-                        Protocol.SensorType.TEMPERATURE, state.getTemperature()));
+                // Always send temperature, in eco mode skip air pressure to save power
+                sendQueue.put(new Message.Measurement(Message.Measurement.SensorType.TEMPERATURE, state.getTemperature()));
 
                 if (state.getMode() == DeviceState.Mode.NORMAL) {
-                    sendQueue.put(Protocol.Message.ofMeasurement(
-                            Protocol.SensorType.AIR_PRESSURE, state.getAirPressure()));
+                    sendQueue.put(new Message.Measurement(Message.Measurement.SensorType.AIR_PRESSURE, state.getAirPressure()));
                 }
             }
         } catch (InterruptedException e) {
@@ -290,11 +281,15 @@ public class IotClient {
 
     private static void closeQuietly(Socket s) {
         if (s != null) {
-            try { s.close(); } catch (IOException ignored) {}
+            try { 
+                s.close(); 
+            } catch (IOException ignored) {}
         }
     }
 
     private static void interruptQuietly(Thread t) {
-        if (t != null) t.interrupt();
+        if (t != null) {
+            t.interrupt();
+        }
     }
 }
