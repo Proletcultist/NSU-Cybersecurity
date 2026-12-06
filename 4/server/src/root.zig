@@ -26,6 +26,12 @@ pub const IotServer = struct {
         // From signal handler
         stop: void,
 
+        // From UserInputHandler
+        turn_on_eco: void,
+        turn_on_normal: void,
+        change_delay: u32,
+        user_input_error: anyerror,
+
         // From DeviceConnectionHandler
         new_connection: *ConnectionHandler,
         connection_verified: ConnectionVerified,
@@ -283,6 +289,80 @@ pub const IotServer = struct {
         }
     };
 
+    const UserInputHandler = struct {
+        target_msg_queue: *std.Io.Queue(Msg),
+
+        pub fn init(target_msg_queue: *std.Io.Queue(Msg)) UserInputHandler {
+            return UserInputHandler {
+                .target_msg_queue = target_msg_queue,
+            };
+        }
+
+        pub fn run(self: *UserInputHandler, io: std.Io, reader: *std.Io.Reader) void {
+            var delay_acc: ?u32 = null;
+
+            while (true) {
+                const byte = reader.takeByte() catch |err| switch (err) {
+                    error.EndOfStream => {
+                        sendMsg(io, self.target_msg_queue, Msg{ .stop = {} }) catch break;
+                        break;
+                    },
+                    error.ReadFailed => {
+                        sendMsg(io, self.target_msg_queue, Msg{ .user_input_error = error.ReadFailed }) catch break;
+                        break;
+                    },
+                };
+
+                switch (byte) {
+                    '0'...'9' => {
+                        const digit: u32 = byte - '0';
+                        const current = delay_acc orelse 0;
+
+                        const mul = @mulWithOverflow(current, 10);
+                        const add = @addWithOverflow(mul[0], digit);
+                        if (mul[1] != 0 or add[1] != 0) {
+                            delay_acc = null;
+                            while (true) {
+                                const skip = reader.takeByte() catch |err| switch (err) {
+                                    error.EndOfStream => {
+                                        sendMsg(io, self.target_msg_queue, Msg{ .stop = {} }) catch break;
+                                        break;
+                                    },
+                                    error.ReadFailed => {
+                                        sendMsg(io, self.target_msg_queue, Msg{ .user_input_error = error.ReadFailed }) catch break;
+                                        break;
+                                    },
+                                };
+                                if (skip < '0' or skip > '9') {
+                                    break;
+                                }
+                            }
+                        } else {
+                            delay_acc = add[0];
+                        }
+                    },
+                    'd' => {
+                        if (delay_acc) |delay| {
+                            delay_acc = null;
+                            sendMsg(io, self.target_msg_queue, Msg{ .change_delay = delay }) catch break;
+                        }
+                    },
+                    'e' => {
+                        delay_acc = null;
+                        sendMsg(io, self.target_msg_queue, Msg{ .turn_on_eco = {} }) catch break;
+                    },
+                    'n' => {
+                        delay_acc = null;
+                        sendMsg(io, self.target_msg_queue, Msg{ .turn_on_normal = {} }) catch break;
+                    },
+                    else => {
+                        delay_acc = null;
+                    },
+                }
+            }
+        }
+    };
+
     pub fn init(
         addr: std.Io.net.IpAddress,
         auth: *ztls.CertKeyPair,
@@ -308,8 +388,6 @@ pub const IotServer = struct {
         sendMsg(io, queue, Msg{ .stop = {} }) catch {};
     }
 
-    // TODO: accept reader and writer
-    // - Run coroutine which will read commands from reader
     pub fn run(
         self: *IotServer, 
         io: std.Io,
@@ -319,14 +397,18 @@ pub const IotServer = struct {
         log_writer: *std.Io.Writer,
         user_input_reader: *std.Io.Reader,
     ) !void {
-        _ = user_input_reader;
-
         var queue_buf: [64]Msg = undefined;
         var queue: std.Io.Queue(Msg) = .init(&queue_buf);
         defer queue.close(io);
 
         var sig_fut = try io.concurrent(signal.SignalHandler(.INT, sigintHandler).run, .{io, .{io, &queue}});
         defer sig_fut.cancel(io);
+
+        var user_input_handler: UserInputHandler = .init(&queue);
+        var user_input_fut = try io.concurrent(UserInputHandler.run, .{
+            &user_input_handler, io, user_input_reader,
+        });
+        defer user_input_fut.cancel(io);
 
         var pool: ConnectionsPool = .init(connections_alloc, connections_pool, .{
             .auth = self.auth,
@@ -368,6 +450,26 @@ pub const IotServer = struct {
                 .connection_verified => |ver| {
                     try log_writer.print("Connected {}\n", .{ver.id});
                     try log_writer.flush();
+                },
+                .turn_on_eco => {
+                    try log_writer.print("Switching devices to eco mode\n", .{});
+                    try log_writer.flush();
+                    // TODO: Broadcast command to verified connections
+                },
+                .turn_on_normal => {
+                    try log_writer.print("Switching devices to normal mode\n", .{});
+                    try log_writer.flush();
+                    // TODO: Broadcast command to verified connections
+                },
+                .change_delay => |delay| {
+                    try log_writer.print("Changing delay to {}\n", .{delay});
+                    try log_writer.flush();
+                    // TODO: Broadcast command to verified connections
+                },
+                .user_input_error => |err| {
+                    try log_writer.print("Fatal user input error: {s}\n", .{@errorName(err)});
+                    try log_writer.flush();
+                    break;
                 },
                 .listener_error => |err| {
                     try log_writer.print("Fatal listener error: {s}\n", .{@errorName(err)});

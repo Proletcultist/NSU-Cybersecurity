@@ -1,4 +1,5 @@
 const std = @import("std");
+const posix = std.posix;
 const builtin = @import("builtin");
 const zio = @import("zio");
 const server = @import("iot_server");
@@ -70,12 +71,28 @@ pub fn main(init: std.process.Init) !void {
     defer rt.deinit();
     const io = rt.io();
 
+    var stdin_file = std.Io.File.stdin();
+    var stderr_file = std.Io.File.stderr();
+
+    // Enable raw mode
+    if (!(stdin_file.isTty(io) catch return)) {
+        return error.ExpectedStdinToBeTerminal;
+    }
+    const old_settings = try posix.tcgetattr(stdin_file.handle);
+    var new_settings = old_settings;
+    new_settings.lflag.ICANON = false;
+    new_settings.lflag.ECHO = false;
+    new_settings.cc[@intFromEnum(std.posix.V.MIN)] = 1;
+    new_settings.cc[@intFromEnum(std.posix.V.TIME)] = 0;
+    try std.posix.tcsetattr(stdin_file.handle, .FLUSH, new_settings);
+    defer std.posix.tcsetattr(stdin_file.handle, .FLUSH, old_settings) catch {};
+
     var stderr_buffer: [1024]u8 = undefined;
-    var stderr_writer = std.Io.File.stderr().writer(io, &stderr_buffer);
+    var stderr_writer = stderr_file.writer(io, &stderr_buffer);
     var stderr = &stderr_writer.interface;
 
     var stdin_buffer: [1024]u8 = undefined;
-    var stdin_reader = std.Io.File.stdin().reader(io, &stdin_buffer);
+    var stdin_reader = stdin_file.reader(io, &stdin_buffer);
     const stdin = &stdin_reader.interface;
 
     const ROOT_CERTIFICATE = ztls.crypto.x509.Certificate.parseDer(ROOT_CERTIFICATE_DER) catch |err| {

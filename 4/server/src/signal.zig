@@ -1,13 +1,14 @@
 const std = @import("std");
+const posix = std.posix;
 
-pub fn SignalHandler(comptime sig: std.posix.SIG, function: anytype) type {
+pub fn SignalHandler(comptime sig: posix.SIG, function: anytype) type {
     const Args = std.meta.ArgsTuple(@TypeOf(function));
 
     return struct {
         var event: std.Io.Event = .unset;
         var saved_io: ?std.Io = null;
 
-        fn handler(_: std.posix.SIG) callconv(.c) void {
+        fn handler(_: posix.SIG) callconv(.c) void {
             if (saved_io) |io| {
                 event.set(io);
             }
@@ -15,15 +16,15 @@ pub fn SignalHandler(comptime sig: std.posix.SIG, function: anytype) type {
 
         pub fn run(io: std.Io, args: Args) void {
             saved_io = io;
-            const act = std.posix.Sigaction {
+            const act = posix.Sigaction {
                 .handler = .{
                     .handler = handler,
                 },
                 .mask = @splat(0),
                 .flags = 0,
             };
-            var oact: std.posix.Sigaction = undefined;
-            std.posix.sigaction(sig, &act, &oact);
+            var oact: posix.Sigaction = undefined;
+            posix.sigaction(sig, &act, &oact);
 
             while (true) {
                 event.wait(io) catch break;
@@ -31,7 +32,7 @@ pub fn SignalHandler(comptime sig: std.posix.SIG, function: anytype) type {
                 _ = @call(.auto, function, args);
             }
 
-            std.posix.sigaction(sig, &oact, null);
+            posix.sigaction(sig, &oact, null);
             saved_io = null;
         }
     };
