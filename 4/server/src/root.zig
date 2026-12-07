@@ -685,7 +685,7 @@ pub const IotServer = struct {
                     break;
                 },
                 .nack => |nack| {
-                    try log_writer.print("[{f} id {?}] Device rejected command {f}]\n", .{
+                    try log_writer.print("[{f} id {?}] Device rejected command {f}\n", .{
                         nack.handler.stream.socket.address,
                         nack.handler.id,
                         nack.command,
