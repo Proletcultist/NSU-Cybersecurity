@@ -49,7 +49,6 @@ public class IotClient {
     private static final String EXPECTED_SERVER_HOSTNAME = "server.mysupadupaiotcompany.com";
     private static final String ALPN_PROTOCOL = "noname/1.0";
     private static final String SERVER_URI_PREFIX = "iot://server/";
-    private static final char[] P12_PASSWORD = "changeit".toCharArray();
 
     public interface StatusCallback {
         void onConnected(long serverId);
@@ -173,12 +172,12 @@ public class IotClient {
         // Load Device Cert + Private Key from res/raw/device.p12
         KeyStore keyStore = KeyStore.getInstance("PKCS12");
         try (InputStream p12In = appContext.getResources().openRawResource(R.raw.device)) {
-            keyStore.load(p12In, P12_PASSWORD);
+            keyStore.load(p12In, null);
         }
 
         KeyManagerFactory kmf = KeyManagerFactory.getInstance(
                 KeyManagerFactory.getDefaultAlgorithm());
-        kmf.init(keyStore, P12_PASSWORD);
+        kmf.init(keyStore, null);
 
         SSLContext ctx = SSLContext.getInstance("TLSv1.3");
         ctx.init(kmf.getKeyManagers(), tmf.getTrustManagers(), null);
