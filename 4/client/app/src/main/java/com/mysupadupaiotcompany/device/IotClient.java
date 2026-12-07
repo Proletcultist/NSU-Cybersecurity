@@ -172,12 +172,12 @@ public class IotClient {
         // Load Device Cert + Private Key from res/raw/device.p12
         KeyStore keyStore = KeyStore.getInstance("PKCS12");
         try (InputStream p12In = appContext.getResources().openRawResource(R.raw.device)) {
-            keyStore.load(p12In, null);
+            keyStore.load(p12In, new char[0]);
         }
 
         KeyManagerFactory kmf = KeyManagerFactory.getInstance(
                 KeyManagerFactory.getDefaultAlgorithm());
-        kmf.init(keyStore, null);
+        kmf.init(keyStore, new char[0]);
 
         SSLContext ctx = SSLContext.getInstance("TLSv1.3");
         ctx.init(kmf.getKeyManagers(), tmf.getTrustManagers(), null);
