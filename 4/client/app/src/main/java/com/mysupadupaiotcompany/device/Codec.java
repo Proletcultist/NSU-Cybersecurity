@@ -48,14 +48,14 @@ public class Codec {
             case COMMAND_NACK:
                 Message.CommandNack cmd_nack = (Message.CommandNack) msg;
 
-                Message.Command inner_cmd = cmd_nack.getCommand();
-                out.writeByte(inner_cmd.getCommandType().getCode());
-                switch (inner_cmd.getCommandType()) {
+                Message.Command nack_inner_cmd = cmd_nack.getCommand();
+                out.writeByte(nack_inner_cmd.getCommandType().getCode());
+                switch (nack_inner_cmd.getCommandType()) {
                     case SWITCH_TO_ECO:
                     case SWITCH_TO_NORMAL:
                         break;
                     case SET_MEASUREMENT_DELAY:
-                        Message.Command.SetMeasurementDelay smd = (Message.Command.SetMeasurementDelay) inner_cmd;
+                        Message.Command.SetMeasurementDelay smd = (Message.Command.SetMeasurementDelay) nack_inner_cmd;
 
                         out.writeInt(smd.getDelay());
                         break;
@@ -74,7 +74,7 @@ public class Codec {
                     Message.Measurement.SensorType.fromCode(in.readByte());
                 long timestamp = in.readLong();
                 double value = in.readDouble();
-                return new Message.Measurement(sensor, value);
+                return new Message.Measurement(sensor, timestamp, value);
             case COMMAND:
                 Message.Command.CommandType cmd_type = 
                     Message.Command.CommandType.fromCode(in.readByte());
@@ -100,9 +100,9 @@ public class Codec {
                         return new Message.CommandAck(new Message.Command.SetMeasurementDelay(delay));
                 }
             case COMMAND_NACK:
-                Message.Command.CommandType inner_cmd_type =
+                Message.Command.CommandType nack_inner_cmd_type =
                     Message.Command.CommandType.fromCode(in.readByte());
-                switch (inner_cmd_type) {
+                switch (nack_inner_cmd_type) {
                     case SWITCH_TO_ECO:
                         return new Message.CommandNack(new Message.Command.SwitchToEco());
                     case SWITCH_TO_NORMAL:

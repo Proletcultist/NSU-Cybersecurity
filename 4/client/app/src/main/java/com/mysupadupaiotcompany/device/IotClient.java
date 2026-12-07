@@ -24,6 +24,12 @@ import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.atomic.AtomicBoolean;
 
+import java.io.ByteArrayOutputStream;
+import java.nio.charset.StandardCharsets;
+import java.security.KeyFactory;
+import java.security.PrivateKey;
+import java.security.spec.PKCS8EncodedKeySpec;
+import android.util.Base64;
 import javax.net.ssl.HostnameVerifier;
 import javax.net.ssl.HttpsURLConnection;
 import javax.net.ssl.KeyManagerFactory;
@@ -268,7 +274,7 @@ public class IotClient {
             while (running.get()) {
                 state.sleepForCurrentDelay();
                 if (!running.get()) break;
-                long timestamp = LocalDateTime.now(ZoneOffset.UTC).toEpochSecond();
+                long timestamp = LocalDateTime.now().toEpochSecond(ZoneOffset.UTC);
 
                 // Always send temperature, in eco mode skip air pressure to save power
                 sendQueue.put(new Message.Measurement(Message.Measurement.SensorType.TEMPERATURE, timestamp, state.getTemperature()));
