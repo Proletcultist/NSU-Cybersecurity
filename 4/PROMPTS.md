@@ -1,0 +1,40 @@
+- I want to use this (https://github.com/ianic/tls.zig) zig library to implement both tls server and tls client. I want to pass my own X509 certificate as a trusted root certificate, it must be trusted only in my program, I don't want to trust it globally. Can it be achived with this library?
+    - Ответил что можно, показал пример без аутентификации клиента, с аутентификацией сервера (клиенту задаётся набор доверенных корневых сертификатов через опцию `.root_ca`).
+- I want to use mTLS, is there an option like `.root_ca` for server to validate client certificate using this root ca?
+    - Ответил, что нет такой опции, хотя, посмотрев сурсы, я убедился в обратном
+- Can I get a certificate received from server after establishing the connection with `ianic/tls.zig` library?
+    - Ответил, что нет, в этот раз его ответ оказался правдив
+- Can I integrate the openssl library with zig's std.Io interface added in 0.16, so I can use some async std.Io backend with openssl?
+    - Ответил, что могу, предложил использовать абстракцию над вводом выводом из openssl - BIO. А именно, использовать openssl с двумя BIO (для чтения и для записи), которые используют буфер в памяти и перекладывать данные из zig'овского std.Io.Writer'а в этот буфер, из другого буфера перекладывать данные в zig'овских std.Io.Reader.
+- How can I link a zig program against openssl?
+    - Ответил, что можно либо добавлять сурсы либы и писать build.zig скрипт для их сборки, либо линковаться с библиотекой, уже установленной на систему
+- In openssl what's the difference between TLS_method(), TLS_server_method() and TLS_client_method()?
+    - Ответил, что разница только в том, какие соединения позволяет создавать метод (любые, только серверные, только клиентские)
+- There can I get the error that occured during `SSL_CTX_new` call?
+    - Ответил, что в openssl используется очередь ошибок и надо доставать их оттуда
+- Can I get a `std.crypto.Certificate.Bundle` zig structure and initialize an openssl `SSL_CTX` `X509_STORE` with certificates from this bundle?
+    - Ответил, что можно, рассказал, что в `std.crypto.Certificate.Bundle` хранятся сертификаты в формате DER и они просто слеплены в один массив в памяти
+- Is it valid code for initialization of ssl_ctx and ssl? (for now no reading/writing): <code>
+    - Ответил, что в одном месте openssl увеличивать reference counter объекта, когда ты его передаёшь ему, а в другом месте он этого не делает, поэтому мне надо этот счётчик самому увеличить.
+- If I want to implement my own Reader for ssl stream, do I need to only implement functions from `std.Io.Reader.vtable`?
+    - Ответил, что да, это так
+- I decided to make openssl use zig allocator, so I can catch more memory errors. I've done it like this: <code> I encountered SEGFAULT at the end of the programm, it is defenitely caused by `c.OPENSSL_cleanup()` call, if I remove this, I just get a lot of leaks. What can be wrong? The openssl version is 4.1.1
+    - Сказал, что даже если я отключаю автоматическую деинициализацию openssl во время exit'а из программы и зову её там, где мне надо (я это делал, т.к. zig'овский debug allocator делает проверку на утечки до exit'а и выдаёт мне кучу ликов, если я не деинициализирую openssl до этого), динмаический линкер всё равно вызывает эту деинициализацию из динамической либы (`_dl_fini`), поэтому происходит обращение к уже деинициализированным данными и dobule free
+- Can I read PEM encoded private key into `c.EVP_PKEY` type with zigs' Reader interface?
+    - Сказал что могу, подал идею о том, что можно сделать свой кастомный BIO, который будет напрямую читать данные из zig'овского Reader'а (или напрямую писать их в Writer) без дополнительной буферизации. Openssl сможет использовать этот BIO для чтения файлов/писания данных TLS сессии
+- (Куча вопросов о том, корректно ли я написал код)
+    - (Куча ответов, про то, что я где то забыл `errdefer`/предложений чёто улучшить)
+
+- (Тут я понял, что не успею доделать свою обёртку над openssl на zig'е и нашёл более-менее популярную либу, которая оборачивает другую C-шную либу и в которой я могу быстро добавить тот функционал, которого мне не хватает)
+
+- Can I use mTLS and get clients' certificate after verification with ztls (https://github.com/lalinsky/ztls) library?
+    - Ответил, что могу, показал пример
+- How can I disable echoing and input buffering on terminal in zig?
+    - Ответил, что надо звать обёртки над POSIX'овыми функциями, показал, как
+- <code> when I stoped this server with SIGINT it closed the connection with client, printed "Stopping server", but hang. What's the problem?
+    - Ответил, что проблема в том, что корутина, которая читает пользовательский ввод заблокирована в блокирующем сисколле, поэтому не может cancel'нуться. Оказалось, что проблема была в этой же корутине, но в другом месте
+
+- Give me a basic example of android app project in android studio and explain me its' structure.
+    - Написал несколько файлов с простым android приложением, объяснил, что происходит и как это работает
+- In which endianness does java DataInputStream.readInt reads integer?
+    - Ответил, что в big-endian
