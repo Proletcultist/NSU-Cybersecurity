@@ -9,6 +9,8 @@ pub fn build(b: *std.Build) void {
             .optimize = optimize,
     });
 
+    const zig_time = b.dependency("zig-time", .{});
+
     const iot_server = b.addModule("iot_server", .{
         .root_source_file = b.path("src/root.zig"),
         .target = target,
@@ -17,6 +19,10 @@ pub fn build(b: *std.Build) void {
             .{
                 .name = "ztls",
                 .module = ztls.module("ztls"),
+            },
+            .{
+                .name = "zig-time",
+                .module = zig_time.module("zig-time"),
             },
         },
     });

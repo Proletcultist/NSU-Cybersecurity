@@ -12,6 +12,7 @@ public class Codec {
                 Message.Measurement measurement = (Message.Measurement) msg;
 
                 out.writeByte(measurement.getSensorType().getCode());
+                out.writeLong(measurement.getTimestamp());
                 out.writeDouble(measurement.getValue());
                 break;
             case COMMAND:
@@ -25,6 +26,7 @@ public class Codec {
                         Message.Command.SetMeasurementDelay smd = (Message.Command.SetMeasurementDelay) cmd;
 
                         out.writeInt(smd.getDelay());
+                        break;
                 }
                 break;
             case COMMAND_ACK:
@@ -40,6 +42,23 @@ public class Codec {
                         Message.Command.SetMeasurementDelay smd = (Message.Command.SetMeasurementDelay) inner_cmd;
 
                         out.writeInt(smd.getDelay());
+                        break;
+                }
+                break;
+            case COMMAND_NACK:
+                Message.CommandNack cmd_nack = (Message.CommandNack) msg;
+
+                Message.Command inner_cmd = cmd_nack.getCommand();
+                out.writeByte(inner_cmd.getCommandType().getCode());
+                switch (inner_cmd.getCommandType()) {
+                    case SWITCH_TO_ECO:
+                    case SWITCH_TO_NORMAL:
+                        break;
+                    case SET_MEASUREMENT_DELAY:
+                        Message.Command.SetMeasurementDelay smd = (Message.Command.SetMeasurementDelay) inner_cmd;
+
+                        out.writeInt(smd.getDelay());
+                        break;
                 }
                 break;
         }
@@ -53,6 +72,7 @@ public class Codec {
             case MEASUREMENT:
                 Message.Measurement.SensorType sensor = 
                     Message.Measurement.SensorType.fromCode(in.readByte());
+                long timestamp = in.readLong();
                 double value = in.readDouble();
                 return new Message.Measurement(sensor, value);
             case COMMAND:
@@ -78,6 +98,18 @@ public class Codec {
                     case SET_MEASUREMENT_DELAY:
                         int delay = in.readInt();
                         return new Message.CommandAck(new Message.Command.SetMeasurementDelay(delay));
+                }
+            case COMMAND_NACK:
+                Message.Command.CommandType inner_cmd_type =
+                    Message.Command.CommandType.fromCode(in.readByte());
+                switch (inner_cmd_type) {
+                    case SWITCH_TO_ECO:
+                        return new Message.CommandNack(new Message.Command.SwitchToEco());
+                    case SWITCH_TO_NORMAL:
+                        return new Message.CommandNack(new Message.Command.SwitchToNormal());
+                    case SET_MEASUREMENT_DELAY:
+                        int delay = in.readInt();
+                        return new Message.CommandNack(new Message.Command.SetMeasurementDelay(delay));
                 }
             default:
                 return null;

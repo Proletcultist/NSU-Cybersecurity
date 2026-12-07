@@ -8,7 +8,8 @@ public interface Message {
     public enum MessageType {
         MEASUREMENT((byte) 1),
         COMMAND((byte) 2),
-        COMMAND_ACK((byte) 3);
+        COMMAND_ACK((byte) 3),
+        COMMAND_NACK((byte) 4);
 
         private final byte code;
         MessageType(byte code) { this.code = code; }
@@ -29,6 +30,7 @@ public interface Message {
 
     public class Measurement implements Message {
         private final SensorType sensorType;
+        private final long timestamp;
         private final double value;
 
         @Override
@@ -40,12 +42,17 @@ public interface Message {
             return sensorType;
         }
 
+        public long getTimestamp() {
+            return timestamp;
+        }
+
         public double getValue() {
             return value;
         }
 
-        public Measurement(SensorType sensorType, double value) {
+        public Measurement(SensorType sensorType, long timestamp, double value) {
             this.sensorType = sensorType;
+            this.timestamp = timestamp;
             this.value = value;
         }
 
@@ -142,6 +149,23 @@ public interface Message {
         @Override
         public MessageType getMessageType() {
             return MessageType.COMMAND_ACK;
+        }
+
+        public Command getCommand() {
+            return command;
+        }
+    }
+
+    public class CommandNack implements Message {
+        private final Command command;
+
+        public CommandNack(Command command) {
+            this.command = command;
+        }
+
+        @Override
+        public MessageType getMessageType() {
+            return MessageType.COMMAND_NACK;
         }
 
         public Command getCommand() {

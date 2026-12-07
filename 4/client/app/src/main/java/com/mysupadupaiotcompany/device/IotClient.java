@@ -16,6 +16,8 @@ import java.security.KeyStore;
 import java.security.cert.Certificate;
 import java.security.cert.CertificateFactory;
 import java.security.cert.X509Certificate;
+import java.time.LocalDateTime;
+import java.time.ZoneOffset;
 import java.util.Collection;
 import java.util.List;
 import java.util.concurrent.BlockingQueue;
@@ -266,12 +268,13 @@ public class IotClient {
             while (running.get()) {
                 state.sleepForCurrentDelay();
                 if (!running.get()) break;
+                long timestamp = LocalDateTime.now(ZoneOffset.UTC).toEpochSecond();
 
                 // Always send temperature, in eco mode skip air pressure to save power
-                sendQueue.put(new Message.Measurement(Message.Measurement.SensorType.TEMPERATURE, state.getTemperature()));
+                sendQueue.put(new Message.Measurement(Message.Measurement.SensorType.TEMPERATURE, timestamp, state.getTemperature()));
 
                 if (state.getMode() == DeviceState.Mode.NORMAL) {
-                    sendQueue.put(new Message.Measurement(Message.Measurement.SensorType.AIR_PRESSURE, state.getAirPressure()));
+                    sendQueue.put(new Message.Measurement(Message.Measurement.SensorType.AIR_PRESSURE, timestamp, state.getAirPressure()));
                 }
             }
         } catch (InterruptedException e) {

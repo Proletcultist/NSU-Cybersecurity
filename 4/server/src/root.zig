@@ -1,5 +1,6 @@
 const std = @import("std");
 pub const ztls = @import("ztls");
+const time = @import("zig-time");
 const signal = @import("signal.zig");
 const san_parse = @import("san_parse.zig");
 const protocol = @import("protocol.zig");
@@ -19,6 +20,11 @@ pub const IotServer = struct {
         connection_error: anyerror,
     };
 
+    const ConnectionNack = struct {
+        handler: *ConnectionHandler,
+        command: protocol.Command,
+    };
+
     const DeviceMeasurement = struct {
         handler: *ConnectionHandler,
         measurement: protocol.Measurement,
@@ -33,6 +39,7 @@ pub const IotServer = struct {
         turn_on_normal: void,
         change_delay: u32,
         user_input_error: anyerror,
+        nack: ConnectionNack,
 
         // From DeviceConnectionHandler
         new_connection: *ConnectionHandler,
@@ -163,6 +170,28 @@ pub const IotServer = struct {
 
                         self.ack_sync.expected_command = null;
                         self.ack_sync.cond.signal(io);
+                    },
+                    .command_nack => |nack| {
+                        {
+                            try self.ack_sync.mtx.lock(io);
+                            defer self.ack_sync.mtx.unlock(io);
+
+                            const expected = self.ack_sync.expected_command orelse
+                                return error.UnexpectedCommandNack;
+
+                            if (!std.meta.eql(nack.command, expected)) {
+                                return error.MismatchedCommandNack;
+                            }
+
+                            self.ack_sync.expected_command = null;
+                            self.ack_sync.cond.signal(io);
+                        }
+                        try sendMsg(io, self.target_msg_queue, Msg{
+                            .nack = .{
+                                .handler = self,
+                                .command = nack.command,
+                            }
+                        });
                     },
                     .command => return error.UnexpectedCommandFromDevice,
                 }
@@ -655,15 +684,24 @@ pub const IotServer = struct {
                     try log_writer.flush();
                     break;
                 },
+                .nack => |nack| {
+                    try log_writer.print("[{f} id {?}] Device rejected command {f}]\n", .{
+                        nack.handler.stream.socket.address,
+                        nack.handler.id,
+                        nack.command,
+                    });
+                    try log_writer.flush();
+                },
                 .listener_error => |err| {
                     try log_writer.print("Fatal listener error: {s}\n", .{@errorName(err)});
                     try log_writer.flush();
                     break;
                 },
                 .measurement => |measurement| {
-                    try log_writer.print("[{f} id {?}] Measurement {?s}: {}\n", .{
+                    try log_writer.print("[{f} id {?}] {f}: Measurement {?s}: {}\n", .{
                         measurement.handler.stream.socket.address,
                         measurement.handler.id,
+                        time.Time.fromTimestamp(measurement.measurement.timestamp).setLoc(time.UTC),
                         std.enums.tagName(protocol.SensorType, measurement.measurement.sensor_type),
                         measurement.measurement.value,
                     });

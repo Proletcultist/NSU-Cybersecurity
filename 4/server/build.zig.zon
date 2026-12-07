@@ -40,6 +40,10 @@
             .url = "git+https://github.com/Proletcultist/ztls.git#27d576fa8622241f4d38cd9499d0c05e980b6f74",
             .hash = "ztls-0.3.0-kXOuzmkSDAAecpIYyv18UKPw3PuU4rMzQi3L7jS_WO5i",
         },
+        .@"zig-time" = .{
+            .url = "git+https://github.com/deatil/zig-time#2cb1717067ba31114f89f37464880dd392c74003",
+            .hash = "zig_time-1.3.6-FD_-Cou8AQDc9HunLAYTCKIe9gZGfq1tXwjZ5gNPWwnp",
+        },
     },
     .paths = .{
         "build.zig",
